@@ -119,7 +119,7 @@ fn run() -> Result<(), String> {
     let watch = || -> Result<(PathBuf, Tail, u64), String> {
         let cwd = resolve_cwd(args.cwd.clone())?;
         let dir = transcript::project_dir(&cwd).ok_or("HOME is not set")?;
-        Ok((cwd, Tail::new(dir), context_limit()?))
+        Ok((cwd, Tail::new(dir).with_cache(transcript::cache_dir()), context_limit()?))
     };
     match args.command {
         Command::Help => {

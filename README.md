@@ -16,7 +16,7 @@ Pitwall is a [herdr](https://herdr.dev) plugin that shows live telemetry for the
 
 Pitwall reads the transcripts that Claude Code writes to `~/.claude/projects/<folder>/<session>.jsonl`. It follows the newest transcript in the folder and switches when a newer one appears. It counts each API request once, although Claude Code writes one line per content block.
 
-Subagents write their own transcripts to `<session>/subagents/agent-<id>.jsonl`, with an `agent-<id>.meta.json` beside each that gives its task, model, effort, and whether it finished. Pitwall reads both and picks up new subagents while the session runs. Its crew numbers are sums over every request. Claude Code's own "subagent tokens" figure is about the subagent's final context size, so it is much smaller than Pitwall's sum.
+Subagents write their own transcripts to `<session>/subagents/agent-<id>.jsonl`, with an `agent-<id>.meta.json` beside each that gives its task, model, effort, and whether it finished. Pitwall reads both and picks up new subagents while the session runs. It keeps the parsed records of each finished subagent in `$XDG_CACHE_HOME/pitwall`, or `~/.cache/pitwall`, until its transcript changes, so the app mod does not parse megabytes of finished work every 1.5 seconds. Deleting the folder is safe. Its crew numbers are sums over every request. Claude Code's own "subagent tokens" figure is about the subagent's final context size, so it is much smaller than Pitwall's sum.
 
 The transcript does not record the model's context window. Pitwall assumes 200,000 tokens. Set `PITWALL_CONTEXT_LIMIT` to change it, for example to `1000000` for a 1M-context model.
 

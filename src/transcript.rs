@@ -8,11 +8,12 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub type Ts = DateTime<Utc>;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub input: u64,
     pub output: u64,
@@ -38,7 +39,7 @@ impl Usage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Record {
     /// One API response. Claude Code writes a response as one line per content
     /// block, and every line repeats the same request id and usage.
@@ -377,6 +378,63 @@ impl FileTail {
             .collect();
         Ok((shrank, records))
     }
+
+    /// `read` from the start of a subagent transcript that no longer
+    /// changes, through a file in `cache` that holds its records for as long
+    /// as the transcript keeps its length and modification time. A cache file
+    /// that cannot be read or written is skipped.
+    fn read_cached(&mut self, cache: &Path) -> io::Result<(bool, Vec<Record>)> {
+        let meta = fs::metadata(&self.path)?;
+        let (len, modified) = (meta.len(), meta.modified()?);
+        let file = cache.join(format!("{}.json", slug(&self.path)));
+        let hit = fs::read(&file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Cached>(&bytes).ok())
+            .filter(|c| c.len == len && c.modified == modified);
+        if let Some(hit) = hit {
+            self.offset = hit.offset;
+            return Ok((false, hit.records));
+        }
+
+        let (shrank, records) = self.read(Source::Subagent)?;
+        let cached = Cached {
+            len,
+            modified,
+            offset: self.offset,
+            records,
+        };
+        // Only a whole transcript that did not grow during the read.
+        if cached.offset == len {
+            let _ = store(cache, &file, &cached);
+        }
+        Ok((shrank, cached.records))
+    }
+}
+
+/// Where pitwall keeps the parsed records of finished subagents:
+/// `$XDG_CACHE_HOME/pitwall`, else `~/.cache/pitwall`.
+pub fn cache_dir() -> Option<PathBuf> {
+    let base = match std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from) {
+        Some(dir) if dir.is_absolute() => dir,
+        _ => PathBuf::from(std::env::var_os("HOME")?).join(".cache"),
+    };
+    Some(base.join("pitwall"))
+}
+
+#[derive(Serialize, Deserialize)]
+struct Cached {
+    len: u64,
+    modified: std::time::SystemTime,
+    offset: u64,
+    records: Vec<Record>,
+}
+
+/// Writes through a temporary file, so a reader never sees half a file.
+fn store(cache: &Path, file: &Path, cached: &Cached) -> io::Result<()> {
+    fs::create_dir_all(cache)?;
+    let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&tmp, serde_json::to_vec(cached)?)?;
+    fs::rename(&tmp, file)
 }
 
 /// Follows the live session in a project folder: the newest transcript by
@@ -387,6 +445,8 @@ pub struct Tail {
     session: Option<FileTail>,
     /// Keyed by agent id.
     crew: BTreeMap<String, FileTail>,
+    /// See `cache_dir`. None reads every transcript in full.
+    cache: Option<PathBuf>,
 }
 
 pub struct Poll {
@@ -413,7 +473,13 @@ impl Tail {
             dir,
             session: None,
             crew: BTreeMap::new(),
+            cache: None,
         }
+    }
+
+    pub fn with_cache(mut self, cache: Option<PathBuf>) -> Self {
+        self.cache = cache;
+        self
     }
 
     pub fn dir(&self) -> &Path {
@@ -447,14 +513,18 @@ impl Tail {
         let subagents = session.path.with_extension("").join("subagents");
         let mut crew = Vec::new();
         for (id, path) in crew_transcripts(&subagents)? {
+            let meta = read_meta(&subagents.join(format!("agent-{id}.meta.json")));
             let tail = self.crew.entry(id.clone()).or_insert_with(|| FileTail::new(path));
-            let (restarted, records) = match tail.read(Source::Subagent) {
+            let read = match &self.cache {
+                Some(cache) if meta.finished && tail.offset == 0 => tail.read_cached(cache),
+                _ => tail.read(Source::Subagent),
+            };
+            let (restarted, records) = match read {
                 Ok(read) => read,
                 // Listed, then removed before the read.
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
-            let meta = read_meta(&subagents.join(format!("agent-{id}.meta.json")));
             crew.push(CrewPoll {
                 id,
                 meta,
@@ -619,6 +689,48 @@ mod tests {
         );
         assert_eq!(*meta["broken"], CrewMeta::default());
         assert_eq!(*meta["none"], CrewMeta::default());
+    }
+
+    #[test]
+    fn a_finished_subagent_is_read_through_the_cache() {
+        let dir = scratch_dir("cache");
+        let cache = dir.join("cache");
+        let project = dir.join("project");
+        let subagents = project.join("s1").join("subagents");
+        fs::create_dir_all(&subagents).unwrap();
+        append(&project.join("s1.jsonl"), &format!("{PROMPT}\n"));
+        let request = |output: u8| {
+            format!(r#"{{"type":"assistant","isSidechain":true,"timestamp":"2026-01-01T10:00:01Z","requestId":"r1","message":{{"usage":{{"output_tokens":{output}}},"content":[]}}}}"#)
+        };
+        let finished = subagents.join("agent-a1.jsonl");
+        append(&finished, &format!("{}\n", request(5)));
+        append(&subagents.join("agent-a1.meta.json"), r#"{"finished":true}"#);
+        append(&subagents.join("agent-b2.jsonl"), &format!("{}\n", request(6)));
+
+        let outputs = || -> Vec<u64> {
+            let mut tail = Tail::new(project.clone()).with_cache(Some(cache.clone()));
+            let poll = tail.poll().unwrap();
+            poll.crew
+                .iter()
+                .map(|c| match c.records.as_slice() {
+                    [Record::Request { usage, .. }] => usage.output,
+                    other => panic!("expected one request, got {other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(outputs(), [5, 6]);
+        // b2 has not finished, so only a1 is cached.
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 1);
+
+        // Same length and modification time: the cache answers.
+        let modified = fs::metadata(&finished).unwrap().modified().unwrap();
+        let set_modified = |t| File::options().write(true).open(&finished).unwrap().set_modified(t).unwrap();
+        fs::write(&finished, format!("{}\n", request(7))).unwrap();
+        set_modified(modified);
+        assert_eq!(outputs(), [5, 6]);
+
+        set_modified(modified + std::time::Duration::from_secs(1));
+        assert_eq!(outputs(), [7, 6]);
     }
 
     #[test]
