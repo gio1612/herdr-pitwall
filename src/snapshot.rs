@@ -38,7 +38,7 @@ pub struct Snapshot<'a> {
     grand_totals: Totals,
     /// As `output_per_minute`, for the crew.
     crew_output_per_minute: Vec<u64>,
-    /// The skills of car and crew, most output first.
+    /// The skills of car and crew, most output first, then most starts.
     skills: Vec<Skill<'a>>,
     /// The skill the car's latest request is credited to, while the car runs.
     active_skill: Option<&'a str>,
@@ -54,6 +54,13 @@ struct Skill<'a> {
     /// Starts by the model's `Skill` tool, and how many of those failed.
     model_calls: u32,
     errors: u32,
+    /// Files of the skill's folder read with the `Read` tool, each counted
+    /// once per transcript, car and crew.
+    reads: u32,
+    /// The distinct files behind `reads`.
+    read_files: usize,
+    /// Crew members that read a file of the skill.
+    read_by_crew: u32,
     /// Requests credited to the skill, car and crew.
     requests: usize,
     output: u64,
@@ -246,6 +253,9 @@ fn skill<'a>(name: &'a str, s: &SkillStats, grand_output: u64) -> Skill<'a> {
         typed: s.typed,
         model_calls: s.model_calls,
         errors: s.errors,
+        reads: s.reads,
+        read_files: s.read_files.len(),
+        read_by_crew: s.read_by_crew,
         requests: s.requests,
         output: s.usage.output,
         input_side: s.usage.context(),
@@ -460,25 +470,25 @@ mod tests {
             json!([
                 {
                     "name": "technical-writing", "plugin": null,
-                    "typed": 0, "model_calls": 1, "errors": 0, "requests": 4,
+                    "typed": 0, "model_calls": 1, "errors": 0, "reads": 0, "read_files": 0, "read_by_crew": 0, "requests": 4,
                     "output": 320, "input_side": 14 + 9_700 + 760, "crew_output": 220, "share": 320.0 / 457.0,
                     "first_ts": at("10:00:06"), "last_ts": at("10:01:20"),
                 },
                 {
                     "name": "pstack:poteto-mode", "plugin": "pstack",
-                    "typed": 1, "model_calls": 0, "errors": 0, "requests": 1,
+                    "typed": 1, "model_calls": 0, "errors": 0, "reads": 0, "read_files": 0, "read_by_crew": 0, "requests": 1,
                     "output": 100, "input_side": 10 + 1_000 + 500, "crew_output": 0, "share": 100.0 / 457.0,
                     "first_ts": at("10:00:00"), "last_ts": at("10:00:06"),
                 },
                 {
                     "name": "dataviz", "plugin": null,
-                    "typed": 0, "model_calls": 1, "errors": 0, "requests": 0,
+                    "typed": 0, "model_calls": 1, "errors": 0, "reads": 0, "read_files": 0, "read_by_crew": 0, "requests": 0,
                     "output": 0, "input_side": 0, "crew_output": 0, "share": 0.0,
                     "first_ts": at("10:00:26"), "last_ts": at("10:00:26"),
                 },
                 {
                     "name": "figma-use", "plugin": null,
-                    "typed": 0, "model_calls": 1, "errors": 1, "requests": 0,
+                    "typed": 0, "model_calls": 1, "errors": 1, "reads": 0, "read_files": 0, "read_by_crew": 0, "requests": 0,
                     "output": 0, "input_side": 0, "crew_output": 0, "share": 0.0,
                     "first_ts": at("10:00:10"), "last_ts": at("10:00:10"),
                 },
@@ -486,5 +496,40 @@ mod tests {
         );
         // The car's turn ended on req_4, which no skill is credited with.
         assert_eq!(v["active_skill"], Value::Null);
+    }
+
+    #[test]
+    fn fixture_reads_as_json() {
+        let mut team = Team::default();
+        let mut tail = Tail::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reads"));
+        team.apply(tail.poll().unwrap());
+        let v = json_at(&team, Some(Path::new("/p/s1.jsonl")), "2026-01-01T10:01:00Z");
+
+        // Car 160, a1 80 and b2 61 output tokens.
+        assert_eq!(v["grand_totals"]["output"], 301);
+        let at = |time: &str| json!(format!("2026-01-01T{time}.000Z"));
+        assert_eq!(
+            v["skills"],
+            json!([
+                {
+                    "name": "pstack:poteto-mode", "plugin": "pstack",
+                    "typed": 1, "model_calls": 0, "errors": 0, "reads": 5, "read_files": 3, "read_by_crew": 2, "requests": 3,
+                    "output": 190, "input_side": 17 + 5_000 + 800, "crew_output": 40, "share": 190.0 / 301.0,
+                    "first_ts": at("10:00:00"), "last_ts": at("10:00:31"),
+                },
+                {
+                    "name": "deploy", "plugin": null,
+                    "typed": 0, "model_calls": 0, "errors": 0, "reads": 1, "read_files": 1, "read_by_crew": 1, "requests": 0,
+                    "output": 0, "input_side": 0, "crew_output": 0, "share": 0.0,
+                    "first_ts": at("10:00:33"), "last_ts": at("10:00:40"),
+                },
+                {
+                    "name": "technical-writing", "plugin": null,
+                    "typed": 0, "model_calls": 0, "errors": 0, "reads": 1, "read_files": 1, "read_by_crew": 1, "requests": 0,
+                    "output": 0, "input_side": 0, "crew_output": 0, "share": 0.0,
+                    "first_ts": at("10:00:15"), "last_ts": at("10:00:15"),
+                },
+            ])
+        );
     }
 }
