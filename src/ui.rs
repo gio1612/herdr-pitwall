@@ -513,19 +513,24 @@ fn render_strategy(frame: &mut Frame, area: Rect, view: &View, skills: &[(&str, 
     section(frame, head, "STRATEGY", note);
 
     // Columns go as the pane narrows: how each skill started, then the bar.
+    // Below 80 columns, STARTED names only the kinds that started the skill.
     let wide = area.width >= 64;
+    let every_kind = area.width >= 80;
     let medium = area.width >= 46;
     const BAR: u16 = 8;
     let shown = &skills[..skills.len().min(STRATEGY_MAX_ROWS)];
     let started = |s: &SkillStats| {
-        let mut spans = vec![
-            Span::styled("typed ", Style::new().fg(DIM)),
-            Span::styled(s.typed.to_string(), Style::new().fg(TEXT)),
-            Span::styled(" · model ", Style::new().fg(DIM)),
-            Span::styled(s.model_calls.to_string(), Style::new().fg(TEXT)),
-        ];
-        if s.errors > 0 {
-            spans.push(Span::styled(format!(" ✗{}", s.errors), Style::new().fg(F1_RED).bold()));
+        let mut spans = Vec::new();
+        for (kind, n) in [("typed", s.typed), ("model", s.model_calls), ("read", s.reads)] {
+            if n == 0 && !every_kind {
+                continue;
+            }
+            let gap = if spans.is_empty() { "" } else { " · " };
+            spans.push(Span::styled(format!("{gap}{kind} "), Style::new().fg(DIM)));
+            spans.push(Span::styled(n.to_string(), Style::new().fg(TEXT)));
+            if kind == "model" && s.errors > 0 {
+                spans.push(Span::styled(format!(" ✗{}", s.errors), Style::new().fg(F1_RED).bold()));
+            }
         }
         Line::from(spans)
     };
@@ -534,7 +539,7 @@ fn render_strategy(frame: &mut Frame, area: Rect, view: &View, skills: &[(&str, 
     if wide {
         header.push("STARTED");
         let width = shown.iter().map(|(_, s)| started(s).width()).max().unwrap_or(0);
-        widths.push(Constraint::Length(width as u16));
+        widths.push(Constraint::Length(width.max("STARTED".len()) as u16));
     }
     header.extend(["REQ", "OUT", if medium { "SHARE" } else { "%" }]);
     widths.extend([
@@ -859,16 +864,50 @@ mod tests {
             println!("{screen}");
         }
         // 420 of 457 output tokens are credited to a skill; technical-writing has 320.
-        for text in ["4 skills · 92% of output", "technical-writing", "poteto-mode pstack", "typed 1 · model 0", "✗1", "70%"] {
+        for text in ["4 skills · 92% of output", "technical-writing", "poteto-mode pstack", "STARTED", "model 1 ✗1", "70%"] {
             assert!(screen.contains(text), "missing {text:?} in\n{screen}");
         }
         let at = |text| screen.find(text).unwrap_or_else(|| panic!("missing {text:?} in\n{screen}"));
         assert!(at("PIT CREW") < at("STRATEGY") && at("STRATEGY") < at("TIMING TOWER"), "{screen}");
+        // Below 80 columns STARTED drops the kinds with no starts.
+        assert!(!screen.contains("model 0"), "{screen}");
+        let wide = draw(&view(&team, Some(Path::new("/s1.jsonl"))), 90, 40);
+        assert!(wide.contains("typed 1 · model 0 · read 0"), "{wide}");
 
         for team in [session(), crew_session()] {
             let screen = draw(&view(&team, Some(Path::new("/s.jsonl"))), 70, 40);
             assert!(!screen.contains("STRATEGY"), "{screen}");
         }
+    }
+
+    #[test]
+    fn strategy_counts_skill_file_reads_as_starts() {
+        let mut team = Team::default();
+        let mut tail = Tail::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reads"));
+        team.apply(tail.poll().unwrap());
+        let row = |screen: &str, skill: &str| -> String {
+            let line = screen.lines().find(|l| l.contains(skill));
+            line.unwrap_or_else(|| panic!("missing {skill:?} in\n{screen}")).to_owned()
+        };
+
+        let wide = draw(&view(&team, Some(Path::new("/s1.jsonl"))), 90, 40);
+        if std::env::var_os("PITWALL_PRINT").is_some() {
+            println!("{wide}");
+        }
+        assert!(wide.contains("3 skills · 63% of output"), "{wide}");
+        assert!(row(&wide, "poteto-mode").contains("typed 1 · model 0 · read 5"), "{wide}");
+        // A skill with only reads gets a row with no requests and no output.
+        let deploy = row(&wide, "deploy");
+        assert!(deploy.contains("typed 0 · model 0 · read 1"), "{wide}");
+        assert_eq!(deploy.split_whitespace().rev().take(3).collect::<Vec<_>>(), ["0%", "0", "0"], "{wide}");
+
+        let narrow = draw(&view(&team, Some(Path::new("/s1.jsonl"))), 70, 40);
+        if std::env::var_os("PITWALL_PRINT").is_some() {
+            println!("{narrow}");
+        }
+        assert!(row(&narrow, "poteto-mode").contains("typed 1 · read 5"), "{narrow}");
+        assert!(row(&narrow, "technical-writing").contains("read 1"), "{narrow}");
+        assert!(!narrow.contains("model 0"), "{narrow}");
     }
 
     #[test]
