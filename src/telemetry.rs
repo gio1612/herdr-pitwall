@@ -1,0 +1,372 @@
+//! Session telemetry, folded from transcript records. Pure: no IO, no clock.
+
+use std::collections::{HashMap, VecDeque};
+
+use crate::transcript::{Record, Ts, Usage};
+
+pub const RADIO_LEN: usize = 50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CarState<'a> {
+    Idle,
+    Thinking,
+    ToolRunning(&'a str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallStatus {
+    InFlight,
+    Ok,
+    Error,
+    /// The turn ended before the call got a result.
+    Dnf,
+}
+
+#[derive(Debug, Clone)]
+pub struct RadioEntry {
+    pub id: String,
+    pub ts: Ts,
+    pub tool: String,
+    pub summary: String,
+    pub status: CallStatus,
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolStats {
+    pub calls: u32,
+    pub errors: u32,
+    /// Calls that got a result, which is what the durations cover.
+    pub completed: u32,
+    pub total_ms: i64,
+    pub max_ms: i64,
+    pub best_ms: Option<i64>,
+    pub last_ms: Option<i64>,
+}
+
+impl ToolStats {
+    pub fn avg_ms(&self) -> Option<i64> {
+        (self.completed > 0).then(|| self.total_ms / i64::from(self.completed))
+    }
+}
+
+struct Pending {
+    name: String,
+    ts: Ts,
+}
+
+#[derive(Default)]
+pub struct Telemetry {
+    /// Keyed by request id: a response's repeated lines overwrite one entry.
+    requests: HashMap<String, (Ts, Usage)>,
+    last_request: Option<String>,
+    tools: HashMap<String, ToolStats>,
+    pending: HashMap<String, Pending>,
+    radio: VecDeque<RadioEntry>,
+    laps: u32,
+    first_ts: Option<Ts>,
+    last_ts: Option<Ts>,
+    model: Option<String>,
+    title: Option<String>,
+    /// Between a prompt and the response that ends its turn.
+    in_turn: bool,
+}
+
+impl Telemetry {
+    pub fn apply(&mut self, record: Record) {
+        if let Some(ts) = record.ts() {
+            self.first_ts = Some(self.first_ts.map_or(ts, |t| t.min(ts)));
+            self.last_ts = Some(self.last_ts.map_or(ts, |t| t.max(ts)));
+        }
+        match record {
+            Record::Request {
+                request_id,
+                ts,
+                model,
+                usage,
+                turn_ended,
+            } => {
+                self.requests.insert(request_id.clone(), (ts, usage));
+                self.last_request = Some(request_id);
+                if model.is_some() {
+                    self.model = model;
+                }
+                self.in_turn = !turn_ended;
+            }
+            Record::ToolCall {
+                id,
+                name,
+                summary,
+                ts,
+            } => {
+                self.tools.entry(name.clone()).or_default().calls += 1;
+                self.radio.push_front(RadioEntry {
+                    id: id.clone(),
+                    ts,
+                    tool: name.clone(),
+                    summary,
+                    status: CallStatus::InFlight,
+                    duration_ms: None,
+                });
+                self.radio.truncate(RADIO_LEN);
+                self.pending.insert(id, Pending { name, ts });
+                self.in_turn = true;
+            }
+            Record::ToolResult { id, ts, is_error } => {
+                self.in_turn = true;
+                // A result whose call came before the transcript's first line.
+                let Some(call) = self.pending.remove(&id) else {
+                    return;
+                };
+                let ms = (ts - call.ts).num_milliseconds().max(0);
+                let stats = self.tools.entry(call.name).or_default();
+                stats.completed += 1;
+                stats.errors += u32::from(is_error);
+                stats.total_ms += ms;
+                stats.max_ms = stats.max_ms.max(ms);
+                stats.best_ms = Some(stats.best_ms.map_or(ms, |b| b.min(ms)));
+                stats.last_ms = Some(ms);
+                if let Some(entry) = self.radio.iter_mut().find(|e| e.id == id) {
+                    entry.status = if is_error { CallStatus::Error } else { CallStatus::Ok };
+                    entry.duration_ms = Some(ms);
+                }
+            }
+            Record::Lap { .. } => {
+                self.laps += 1;
+                self.end_pending_calls();
+                self.in_turn = true;
+            }
+            Record::Interrupt { .. } => {
+                self.end_pending_calls();
+                self.in_turn = false;
+            }
+            Record::Title(title) => self.title = Some(title),
+        }
+    }
+
+    fn end_pending_calls(&mut self) {
+        for (id, _) in self.pending.drain() {
+            if let Some(entry) = self.radio.iter_mut().find(|e| e.id == id) {
+                entry.status = CallStatus::Dnf;
+            }
+        }
+    }
+
+    pub fn totals(&self) -> Usage {
+        self.requests
+            .values()
+            .fold(Usage::default(), |sum, (_, usage)| sum.add(*usage))
+    }
+
+    pub fn request_count(&self) -> usize {
+        self.requests.len()
+    }
+
+    /// Context fill of the latest request.
+    pub fn context_used(&self) -> u64 {
+        self.last_request
+            .as_ref()
+            .and_then(|id| self.requests.get(id))
+            .map_or(0, |(_, usage)| usage.context())
+    }
+
+    /// Share of input-side tokens served from the prompt cache.
+    pub fn cache_hit_rate(&self) -> Option<f64> {
+        let totals = self.totals();
+        let input_side = totals.context();
+        (input_side > 0).then(|| totals.cache_read as f64 / input_side as f64)
+    }
+
+    /// Output tokens per minute for the `minutes` minutes ending at `end`,
+    /// oldest first.
+    pub fn output_per_minute(&self, end: Ts, minutes: usize) -> Vec<u64> {
+        let mut buckets = vec![0; minutes];
+        let end_minute = end.timestamp().div_euclid(60);
+        for (ts, usage) in self.requests.values() {
+            let age = end_minute - ts.timestamp().div_euclid(60);
+            if let Ok(age) = usize::try_from(age)
+                && age < minutes
+            {
+                buckets[minutes - 1 - age] += usage.output;
+            }
+        }
+        buckets
+    }
+
+    /// Tools with the most calls first.
+    pub fn tools_ranked(&self) -> Vec<(&str, &ToolStats)> {
+        let mut tools: Vec<_> = self.tools.iter().map(|(n, s)| (n.as_str(), s)).collect();
+        tools.sort_by(|a, b| b.1.calls.cmp(&a.1.calls).then(a.0.cmp(b.0)));
+        tools
+    }
+
+    pub fn in_flight(&self, tool: &str) -> usize {
+        self.pending.values().filter(|p| p.name == tool).count()
+    }
+
+    /// Tool calls, newest first.
+    pub fn radio(&self) -> impl Iterator<Item = &RadioEntry> {
+        self.radio.iter()
+    }
+
+    pub fn car_state(&self) -> CarState<'_> {
+        if !self.in_turn {
+            return CarState::Idle;
+        }
+        match self.pending.values().max_by_key(|p| p.ts) {
+            Some(call) => CarState::ToolRunning(&call.name),
+            None => CarState::Thinking,
+        }
+    }
+
+    pub fn laps(&self) -> u32 {
+        self.laps
+    }
+
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    pub fn first_ts(&self) -> Option<Ts> {
+        self.first_ts
+    }
+
+    pub fn last_ts(&self) -> Option<Ts> {
+        self.last_ts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transcript::parse_line;
+
+    fn fold(jsonl: &str) -> Telemetry {
+        let mut t = Telemetry::default();
+        for record in jsonl.lines().flat_map(parse_line) {
+            t.apply(record);
+        }
+        t
+    }
+
+    const SESSION: &str = include_str!("../tests/fixtures/session.jsonl");
+
+    #[test]
+    fn repeated_response_lines_count_once() {
+        let t = fold(SESSION);
+        // req_1 is written as three lines and req_2 as two; the sidechain
+        // request must not count.
+        assert_eq!(t.request_count(), 2);
+        assert_eq!(
+            t.totals(),
+            Usage {
+                input: 10 + 4,
+                output: 300 + 50,
+                cache_read: 1000 + 1500,
+                cache_write: 500 + 200,
+                thinking: 120,
+            }
+        );
+    }
+
+    #[test]
+    fn latest_request_sets_context_fill() {
+        let t = fold(SESSION);
+        assert_eq!(t.context_used(), 4 + 1500 + 200);
+    }
+
+    #[test]
+    fn tool_results_time_and_flag_calls() {
+        let t = fold(SESSION);
+        let tools: HashMap<_, _> = t.tools_ranked().into_iter().collect();
+
+        let bash = tools["Bash"];
+        assert_eq!((bash.calls, bash.completed, bash.errors), (2, 2, 1));
+        assert_eq!(bash.best_ms, Some(1_500));
+        assert_eq!(bash.max_ms, 4_000);
+        assert_eq!(bash.avg_ms(), Some(2_750));
+        assert_eq!(bash.last_ms, Some(4_000));
+
+        let read = tools["Read"];
+        assert_eq!((read.calls, read.completed, read.errors), (1, 1, 0));
+        assert_eq!(read.last_ms, Some(250));
+
+        let ranked: Vec<_> = t.tools_ranked().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(ranked, ["Bash", "Read"]);
+    }
+
+    #[test]
+    fn radio_lists_calls_newest_first_with_outcome() {
+        let t = fold(SESSION);
+        let radio: Vec<_> = t
+            .radio()
+            .map(|e| (e.tool.as_str(), e.summary.as_str(), e.status, e.duration_ms))
+            .collect();
+        assert_eq!(
+            radio,
+            [
+                ("Bash", "Build release", CallStatus::Error, Some(4_000)),
+                ("Read", "main.rs", CallStatus::Ok, Some(250)),
+                ("Bash", "List files", CallStatus::Ok, Some(1_500)),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_human_prompts_count_as_laps() {
+        // The fixture has two human prompts plus a skill body (isMeta), an
+        // interrupt, a task notification, a local command and tool results.
+        let t = fold(SESSION);
+        assert_eq!(t.laps(), 2);
+        assert_eq!(t.title(), Some("Build the pitwall"));
+        assert_eq!(t.model(), Some("claude-opus-5-5"));
+    }
+
+    #[test]
+    fn car_state_follows_the_turn() {
+        let mut t = Telemetry::default();
+        assert_eq!(t.car_state(), CarState::Idle);
+        let lines = [
+            r#"{"type":"user","timestamp":"2026-01-01T10:00:00Z","origin":{"kind":"human"},"message":{"content":"go"}}"#,
+            r#"{"type":"assistant","timestamp":"2026-01-01T10:00:01Z","requestId":"r1","message":{"model":"m","stop_reason":"tool_use","usage":{"output_tokens":1},"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}}]}}"#,
+            r#"{"type":"user","timestamp":"2026-01-01T10:00:02Z","message":{"content":[{"type":"tool_result","tool_use_id":"t1"}]}}"#,
+            r#"{"type":"assistant","timestamp":"2026-01-01T10:00:03Z","requestId":"r2","message":{"model":"m","stop_reason":"end_turn","usage":{"output_tokens":1},"content":[{"type":"text","text":"done"}]}}"#,
+        ];
+        let expected = [
+            CarState::Thinking,
+            CarState::ToolRunning("Bash"),
+            CarState::Thinking,
+            CarState::Idle,
+        ];
+        for (line, state) in lines.iter().zip(expected) {
+            for record in parse_line(line) {
+                t.apply(record);
+            }
+            assert_eq!(t.car_state(), state, "after {line}");
+        }
+    }
+
+    #[test]
+    fn calls_left_open_by_a_new_prompt_did_not_finish() {
+        let t = fold(concat!(
+            r#"{"type":"assistant","timestamp":"2026-01-01T10:00:01Z","requestId":"r1","message":{"stop_reason":"tool_use","usage":{},"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}}]}}"#,
+            "\n",
+            r#"{"type":"user","timestamp":"2026-01-01T10:05:00Z","origin":{"kind":"human"},"message":{"content":"again"}}"#,
+        ));
+        assert_eq!(t.radio().next().map(|e| e.status), Some(CallStatus::Dnf));
+        assert_eq!(t.in_flight("Bash"), 0);
+        assert_eq!(t.car_state(), CarState::Thinking);
+    }
+
+    #[test]
+    fn output_tokens_bucket_by_minute() {
+        let t = fold(SESSION);
+        let end: Ts = "2026-01-01T10:03:59Z".parse().unwrap();
+        // req_1 at 10:00 (300 out), req_2 at 10:02 (50 out).
+        assert_eq!(t.output_per_minute(end, 5), [0, 300, 0, 50, 0]);
+    }
+}

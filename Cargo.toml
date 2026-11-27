@@ -1,0 +1,13 @@
+[package]
+name = "pitwall"
+version = "0.1.0"
+edition = "2024"
+description = "F1 pitwall-style live telemetry for a Claude Code session, as a herdr plugin pane"
+
+[dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["std", "clock"] }
+ratatui = "0.30.2"
+serde_json = "1.0.154"
+
+[profile.release]
+strip = true
