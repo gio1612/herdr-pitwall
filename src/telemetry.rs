@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::transcript::{CrewMeta, Poll, Record, Ts, Usage};
+use crate::transcript::{CrewMeta, Poll, Record, SkillStart, Ts, Usage};
 
 pub const RADIO_LEN: usize = 50;
 
@@ -60,18 +60,64 @@ impl ToolStats {
     }
 }
 
+/// What a skill did: how it started and the requests credited to it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkillStats {
+    /// Started as a slash command the human typed.
+    pub typed: u32,
+    /// Started by the model's `Skill` tool.
+    pub model_calls: u32,
+    /// Model calls whose result was an error.
+    pub errors: u32,
+    /// Requests Claude Code credits to the skill, each counted once.
+    pub requests: usize,
+    pub usage: Usage,
+    /// The crew's part of `usage.output`.
+    pub crew_output: u64,
+    pub first_ts: Option<Ts>,
+    pub last_ts: Option<Ts>,
+}
+
+impl SkillStats {
+    fn seen(&mut self, ts: Ts) {
+        self.first_ts = Some(self.first_ts.map_or(ts, |t| t.min(ts)));
+        self.last_ts = Some(self.last_ts.map_or(ts, |t| t.max(ts)));
+    }
+
+    fn add(&mut self, other: &SkillStats) {
+        self.typed += other.typed;
+        self.model_calls += other.model_calls;
+        self.errors += other.errors;
+        self.requests += other.requests;
+        self.usage = self.usage.add(other.usage);
+        self.crew_output += other.crew_output;
+        self.first_ts = self.first_ts.into_iter().chain(other.first_ts).min();
+        self.last_ts = self.last_ts.into_iter().chain(other.last_ts).max();
+    }
+}
+
+struct Request {
+    ts: Ts,
+    usage: Usage,
+    skill: Option<String>,
+}
+
 struct Pending {
     name: String,
     ts: Ts,
+    /// The skill a `Skill` call starts, whose errors it counts.
+    skill: Option<String>,
 }
 
 #[derive(Default)]
 pub struct Telemetry {
     /// Keyed by request id: a response's repeated lines overwrite one entry.
-    requests: HashMap<String, (Ts, Usage)>,
+    requests: HashMap<String, Request>,
     last_request: Option<String>,
     tools: HashMap<String, ToolStats>,
     pending: HashMap<String, Pending>,
+    /// How each skill started. `skills` adds the requests.
+    skill_starts: HashMap<String, SkillStats>,
     radio: VecDeque<RadioEntry>,
     laps: u32,
     first_ts: Option<Ts>,
@@ -95,8 +141,9 @@ impl Telemetry {
                 model,
                 usage,
                 turn_ended,
+                skill,
             } => {
-                self.requests.insert(request_id.clone(), (ts, usage));
+                self.requests.insert(request_id.clone(), Request { ts, usage, skill });
                 self.last_request = Some(request_id);
                 if model.is_some() {
                     self.model = model;
@@ -119,7 +166,7 @@ impl Telemetry {
                     duration_ms: None,
                 });
                 self.radio.truncate(RADIO_LEN);
-                self.pending.insert(id, Pending { name, ts });
+                self.pending.insert(id, Pending { name, ts, skill: None });
                 self.in_turn = true;
             }
             Record::ToolResult { id, ts, is_error } => {
@@ -128,6 +175,11 @@ impl Telemetry {
                 let Some(call) = self.pending.remove(&id) else {
                     return;
                 };
+                if is_error
+                    && let Some(stats) = call.skill.and_then(|skill| self.skill_starts.get_mut(&skill))
+                {
+                    stats.errors += 1;
+                }
                 let ms = (ts - call.ts).num_milliseconds().max(0);
                 let stats = self.tools.entry(call.name).or_default();
                 stats.completed += 1;
@@ -151,6 +203,19 @@ impl Telemetry {
                 self.in_turn = false;
             }
             Record::Title(title) => self.title = Some(title),
+            Record::SkillUse { name, how, ts } => {
+                let stats = self.skill_starts.entry(name.clone()).or_default();
+                stats.seen(ts);
+                match how {
+                    SkillStart::Typed => stats.typed += 1,
+                    SkillStart::Model { tool_use_id } => {
+                        stats.model_calls += 1;
+                        if let Some(call) = self.pending.get_mut(&tool_use_id) {
+                            call.skill = Some(name);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -165,7 +230,31 @@ impl Telemetry {
     pub fn totals(&self) -> Usage {
         self.requests
             .values()
-            .fold(Usage::default(), |sum, (_, usage)| sum.add(*usage))
+            .fold(Usage::default(), |sum, r| sum.add(r.usage))
+    }
+
+    /// Every skill that started or has requests credited to it.
+    fn skills(&self) -> HashMap<&str, SkillStats> {
+        let mut skills: HashMap<&str, SkillStats> = self
+            .skill_starts
+            .iter()
+            .map(|(name, stats)| (name.as_str(), stats.clone()))
+            .collect();
+        for r in self.requests.values() {
+            if let Some(name) = r.skill.as_deref() {
+                let stats = skills.entry(name).or_default();
+                stats.requests += 1;
+                stats.usage = stats.usage.add(r.usage);
+                stats.seen(r.ts);
+            }
+        }
+        skills
+    }
+
+    /// The skill the latest request is credited to, while a turn runs.
+    pub fn active_skill(&self) -> Option<&str> {
+        let latest = self.last_request.as_ref().and_then(|id| self.requests.get(id))?;
+        latest.skill.as_deref().filter(|_| self.in_turn)
     }
 
     pub fn request_count(&self) -> usize {
@@ -177,7 +266,7 @@ impl Telemetry {
         self.last_request
             .as_ref()
             .and_then(|id| self.requests.get(id))
-            .map_or(0, |(_, usage)| usage.context())
+            .map_or(0, |r| r.usage.context())
     }
 
     /// Share of input-side tokens served from the prompt cache.
@@ -192,12 +281,12 @@ impl Telemetry {
     pub fn output_per_minute(&self, end: Ts, minutes: usize) -> Vec<u64> {
         let mut buckets = vec![0; minutes];
         let end_minute = end.timestamp().div_euclid(60);
-        for (ts, usage) in self.requests.values() {
-            let age = end_minute - ts.timestamp().div_euclid(60);
+        for r in self.requests.values() {
+            let age = end_minute - r.ts.timestamp().div_euclid(60);
             if let Ok(age) = usize::try_from(age)
                 && age < minutes
             {
-                buckets[minutes - 1 - age] += usage.output;
+                buckets[minutes - 1 - age] += r.usage.output;
             }
         }
         buckets
@@ -384,6 +473,20 @@ impl Team {
         self.car.totals().add(self.crew_totals())
     }
 
+    /// The skills of car and crew in one table, most output first.
+    pub fn skills(&self) -> Vec<(&str, SkillStats)> {
+        let mut skills = self.car.skills();
+        for m in &self.crew {
+            for (name, stats) in m.telemetry.skills() {
+                let crew = SkillStats { crew_output: stats.usage.output, ..stats };
+                skills.entry(name).or_default().add(&crew);
+            }
+        }
+        let mut skills: Vec<_> = skills.into_iter().collect();
+        skills.sort_by(|a, b| b.1.usage.output.cmp(&a.1.usage.output).then(a.0.cmp(b.0)));
+        skills
+    }
+
     /// The crew's output tokens per minute, as `Telemetry::output_per_minute`.
     pub fn crew_output_per_minute(&self, end: Ts, minutes: usize) -> Vec<u64> {
         let mut sum = vec![0; minutes];
@@ -399,12 +502,13 @@ impl Team {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transcript::{Source, Tail, parse_line};
+    use crate::transcript::{Parser, Source, Tail};
     use std::path::Path;
 
     fn fold(jsonl: &str) -> Telemetry {
         let mut t = Telemetry::default();
-        for record in jsonl.lines().flat_map(|line| parse_line(line, Source::Session)) {
+        let mut parser = Parser::new(Source::Session);
+        for record in jsonl.lines().flat_map(|line| parser.line(line)) {
             t.apply(record);
         }
         t
@@ -500,8 +604,9 @@ mod tests {
             CarState::Thinking,
             CarState::Idle,
         ];
+        let mut parser = Parser::new(Source::Session);
         for (line, state) in lines.iter().zip(expected) {
-            for record in parse_line(line, Source::Session) {
+            for record in parser.line(line) {
                 t.apply(record);
             }
             assert_eq!(t.car_state(now), state, "after {line}");
@@ -529,7 +634,7 @@ mod tests {
         // The fixture ends on a prompt at 10:03:00, so the turn is running.
         assert_eq!(t.clock_seconds(now), 240);
         let end = r#"{"type":"assistant","timestamp":"2026-01-01T10:03:10Z","requestId":"r9","message":{"stop_reason":"end_turn","usage":{},"content":[]}}"#;
-        for record in parse_line(end, Source::Session) {
+        for record in Parser::new(Source::Session).line(end) {
             t.apply(record);
         }
         assert_eq!(t.clock_seconds(now), 190);
@@ -628,5 +733,96 @@ mod tests {
         });
         assert!(team.crew().is_empty());
         assert_eq!(team.grand_totals(), Usage::default());
+    }
+
+    /// The fixture session s1 with subagent k1, both using skills.
+    fn skills_fixture() -> Team {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/skills");
+        let mut team = Team::default();
+        team.apply(Tail::new(dir).poll().unwrap());
+        team
+    }
+
+    #[test]
+    fn skills_of_car_and_crew_merge_into_one_table() {
+        let team = skills_fixture();
+        let usage = |input, output, cache_read, cache_write| Usage { input, output, cache_read, cache_write, thinking: 0 };
+        let ts = |time| Some(at(time));
+        assert_eq!(
+            team.skills(),
+            [
+                // Loaded by the car's model. Its requests: req_2 and req_3 in
+                // the car, req_k1 (two lines) and req_k3 in the crew.
+                (
+                    "technical-writing",
+                    SkillStats {
+                        typed: 0,
+                        model_calls: 1,
+                        errors: 0,
+                        requests: 4,
+                        usage: usage(14, 320, 9_700, 760),
+                        crew_output: 220,
+                        first_ts: ts("10:00:06"),
+                        last_ts: ts("10:01:20"),
+                    }
+                ),
+                // Typed. Its one request, req_1, is written as two lines.
+                (
+                    "pstack:poteto-mode",
+                    SkillStats {
+                        typed: 1,
+                        requests: 1,
+                        usage: usage(10, 100, 1_000, 500),
+                        first_ts: ts("10:00:00"),
+                        last_ts: ts("10:00:06"),
+                        ..SkillStats::default()
+                    }
+                ),
+                // Called in the crew, and with no requests credited to it.
+                (
+                    "dataviz",
+                    SkillStats {
+                        model_calls: 1,
+                        first_ts: ts("10:00:26"),
+                        last_ts: ts("10:00:26"),
+                        ..SkillStats::default()
+                    }
+                ),
+                // Called, and the call failed.
+                (
+                    "figma-use",
+                    SkillStats {
+                        model_calls: 1,
+                        errors: 1,
+                        first_ts: ts("10:00:10"),
+                        last_ts: ts("10:00:10"),
+                        ..SkillStats::default()
+                    }
+                ),
+            ]
+        );
+        // /model and /init are commands, not skills, and the requests credited
+        // to no skill stay out of the table.
+        assert_eq!(team.grand_totals().output, 457);
+    }
+
+    #[test]
+    fn the_active_skill_is_the_latest_requests_while_the_turn_runs() {
+        let request = |id: &str, skill: &str, stop: &str| {
+            format!(
+                r#"{{"type":"assistant","timestamp":"2026-01-01T10:00:01Z","requestId":"{id}","attributionSkill":{skill},"message":{{"stop_reason":"{stop}","usage":{{}},"content":[]}}}}"#
+            )
+        };
+        let mut t = Telemetry::default();
+        let mut parser = Parser::new(Source::Session);
+        let mut after = |line: String| {
+            for record in parser.line(&line) {
+                t.apply(record);
+            }
+            t.active_skill().map(str::to_owned)
+        };
+        assert_eq!(after(request("r1", r#""pdf""#, "tool_use")), Some("pdf".into()));
+        assert_eq!(after(request("r2", "null", "tool_use")), None);
+        assert_eq!(after(request("r3", r#""pdf""#, "end_turn")), None);
     }
 }

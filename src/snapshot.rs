@@ -6,7 +6,7 @@ use std::path::Path;
 use chrono::{Local, SecondsFormat};
 use serde::Serialize;
 
-use crate::telemetry::{CallStatus, CarState, CrewMember, Team};
+use crate::telemetry::{CallStatus, CarState, CrewMember, SkillStats, Team};
 use crate::transcript::{Ts, Usage};
 
 const MINUTES: usize = 60;
@@ -38,6 +38,34 @@ pub struct Snapshot<'a> {
     grand_totals: Totals,
     /// As `output_per_minute`, for the crew.
     crew_output_per_minute: Vec<u64>,
+    /// The skills of car and crew, most output first.
+    skills: Vec<Skill<'a>>,
+    /// The skill the car's latest request is credited to, while the car runs.
+    active_skill: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct Skill<'a> {
+    /// `plugin:skill` for a plugin's skill.
+    name: &'a str,
+    plugin: Option<&'a str>,
+    /// Starts as a slash command the human typed.
+    typed: u32,
+    /// Starts by the model's `Skill` tool, and how many of those failed.
+    model_calls: u32,
+    errors: u32,
+    /// Requests credited to the skill, car and crew.
+    requests: usize,
+    output: u64,
+    /// Input, cache read and cache write tokens.
+    input_side: u64,
+    /// The crew's part of `output`.
+    crew_output: u64,
+    /// `output` over `grand_totals.output`, 0 to 1.
+    share: f64,
+    /// As radio times.
+    first_ts: Option<String>,
+    last_ts: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -176,10 +204,7 @@ pub fn project<'a>(team: &'a Team, session: Option<&Path>, context_limit: u64, n
             .radio()
             .take(RADIO_ROWS)
             .map(|entry| Radio {
-                ts: entry
-                    .ts
-                    .with_timezone(&Local)
-                    .to_rfc3339_opts(SecondsFormat::Millis, false),
+                ts: local(entry.ts),
                 tool: &entry.tool,
                 summary: &entry.summary,
                 status: match entry.status {
@@ -198,6 +223,36 @@ pub fn project<'a>(team: &'a Team, session: Option<&Path>, context_limit: u64, n
         crew_totals: team.crew_totals().into(),
         grand_totals: team.grand_totals().into(),
         crew_output_per_minute: team.crew_output_per_minute(now, MINUTES),
+        skills: {
+            let grand = team.grand_totals().output;
+            team.skills()
+                .into_iter()
+                .map(|(name, stats)| skill(name, &stats, grand))
+                .collect()
+        },
+        active_skill: t.active_skill(),
+    }
+}
+
+/// RFC 3339 in local time, so characters 11..19 are the wall clock.
+fn local(ts: Ts) -> String {
+    ts.with_timezone(&Local).to_rfc3339_opts(SecondsFormat::Millis, false)
+}
+
+fn skill<'a>(name: &'a str, s: &SkillStats, grand_output: u64) -> Skill<'a> {
+    Skill {
+        name,
+        plugin: name.split_once(':').map(|(plugin, _)| plugin),
+        typed: s.typed,
+        model_calls: s.model_calls,
+        errors: s.errors,
+        requests: s.requests,
+        output: s.usage.output,
+        input_side: s.usage.context(),
+        crew_output: s.crew_output,
+        share: if grand_output > 0 { s.usage.output as f64 / grand_output as f64 } else { 0.0 },
+        first_ts: s.first_ts.map(local),
+        last_ts: s.last_ts.map(local),
     }
 }
 
@@ -234,25 +289,35 @@ fn crew(m: &CrewMember, now: Ts) -> Crew<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transcript::{Source, Tail, parse_line};
+    use crate::transcript::{Parser, Source, Tail};
     use serde_json::{Value, json};
 
     /// A session without subagents.
     fn fold(jsonl: &str) -> Team {
         let mut team = Team::default();
-        for record in jsonl.lines().flat_map(|line| parse_line(line, Source::Session)) {
+        let mut parser = Parser::new(Source::Session);
+        for record in jsonl.lines().flat_map(|line| parser.line(line)) {
             team.car.apply(record);
         }
         team
     }
 
-    /// The JSON a reader gets, with radio times moved to UTC so the test does
-    /// not depend on the machine's zone.
+    /// The JSON a reader gets, with radio and skill times moved to UTC so the
+    /// test does not depend on the machine's zone.
     fn json_at(t: &Team, session: Option<&Path>, now: &str) -> Value {
         let mut v = serde_json::to_value(project(t, session, 200_000, now.parse().unwrap())).unwrap();
+        let utc = |ts: &mut Value| {
+            if let Some(local) = ts.as_str() {
+                let parsed = chrono::DateTime::parse_from_rfc3339(local).unwrap();
+                *ts = json!(parsed.with_timezone(&chrono::Utc).to_rfc3339_opts(SecondsFormat::Millis, true));
+            }
+        };
         for entry in v["radio"].as_array_mut().unwrap() {
-            let ts = chrono::DateTime::parse_from_rfc3339(entry["ts"].as_str().unwrap()).unwrap();
-            entry["ts"] = json!(ts.with_timezone(&chrono::Utc).to_rfc3339_opts(SecondsFormat::Millis, true));
+            utc(&mut entry["ts"]);
+        }
+        for skill in v["skills"].as_array_mut().unwrap() {
+            utc(&mut skill["first_ts"]);
+            utc(&mut skill["last_ts"]);
         }
         v
     }
@@ -280,6 +345,9 @@ mod tests {
                 "crew_totals": { "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "thinking": 0 },
                 "grand_totals": totals,
                 "crew_output_per_minute": vec![0; 60],
+                // The skill body in the fixture answers no command.
+                "skills": [],
+                "active_skill": null,
                 "tools": [
                     { "name": "Bash", "calls": 2, "errors": 1, "in_flight": 0, "last_ms": 4000, "avg_ms": 2750, "max_ms": 4000, "best": false },
                     { "name": "Read", "calls": 1, "errors": 0, "in_flight": 0, "last_ms": 250, "avg_ms": 250, "max_ms": 250, "best": true },
@@ -375,5 +443,48 @@ mod tests {
         crew_per_minute[56] = 335;
         crew_per_minute[57] = 110;
         assert_eq!(v["crew_output_per_minute"], json!(crew_per_minute));
+    }
+
+    #[test]
+    fn fixture_skills_as_json() {
+        let mut team = Team::default();
+        let mut tail = Tail::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/skills"));
+        team.apply(tail.poll().unwrap());
+        let v = json_at(&team, Some(Path::new("/p/s1.jsonl")), "2026-01-01T10:02:00Z");
+
+        // Car 207 and crew 250 output tokens.
+        assert_eq!(v["grand_totals"]["output"], 457);
+        let at = |time: &str| json!(format!("2026-01-01T{time}.000Z"));
+        assert_eq!(
+            v["skills"],
+            json!([
+                {
+                    "name": "technical-writing", "plugin": null,
+                    "typed": 0, "model_calls": 1, "errors": 0, "requests": 4,
+                    "output": 320, "input_side": 14 + 9_700 + 760, "crew_output": 220, "share": 320.0 / 457.0,
+                    "first_ts": at("10:00:06"), "last_ts": at("10:01:20"),
+                },
+                {
+                    "name": "pstack:poteto-mode", "plugin": "pstack",
+                    "typed": 1, "model_calls": 0, "errors": 0, "requests": 1,
+                    "output": 100, "input_side": 10 + 1_000 + 500, "crew_output": 0, "share": 100.0 / 457.0,
+                    "first_ts": at("10:00:00"), "last_ts": at("10:00:06"),
+                },
+                {
+                    "name": "dataviz", "plugin": null,
+                    "typed": 0, "model_calls": 1, "errors": 0, "requests": 0,
+                    "output": 0, "input_side": 0, "crew_output": 0, "share": 0.0,
+                    "first_ts": at("10:00:26"), "last_ts": at("10:00:26"),
+                },
+                {
+                    "name": "figma-use", "plugin": null,
+                    "typed": 0, "model_calls": 1, "errors": 1, "requests": 0,
+                    "output": 0, "input_side": 0, "crew_output": 0, "share": 0.0,
+                    "first_ts": at("10:00:10"), "last_ts": at("10:00:10"),
+                },
+            ])
+        );
+        // The car's turn ended on req_4, which no skill is credited with.
+        assert_eq!(v["active_skill"], Value::Null);
     }
 }

@@ -49,6 +49,8 @@ pub enum Record {
         model: Option<String>,
         usage: Usage,
         turn_ended: bool,
+        /// The skill Claude Code credits the request to.
+        skill: Option<String>,
     },
     ToolCall {
         id: String,
@@ -66,6 +68,18 @@ pub enum Record {
     /// The human stopped the turn.
     Interrupt { ts: Ts },
     Title(String),
+    /// A skill started. `name` is how Claude Code names it, `plugin:skill`
+    /// for a plugin's skill.
+    SkillUse { name: String, how: SkillStart, ts: Ts },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SkillStart {
+    /// The human typed it as a slash command.
+    Typed,
+    /// The model called the `Skill` tool. The call's result says whether
+    /// the skill loaded.
+    Model { tool_use_id: String },
 }
 
 impl Record {
@@ -75,7 +89,8 @@ impl Record {
             | Record::ToolCall { ts, .. }
             | Record::ToolResult { ts, .. }
             | Record::Lap { ts }
-            | Record::Interrupt { ts } => Some(*ts),
+            | Record::Interrupt { ts }
+            | Record::SkillUse { ts, .. } => Some(*ts),
             Record::Title(_) => None,
         }
     }
@@ -90,25 +105,145 @@ pub enum Source {
     Subagent,
 }
 
-/// Parses one transcript line. Lines of other types, malformed lines and
-/// sidechain lines in a session transcript yield nothing.
-pub fn parse_line(line: &str, source: Source) -> Vec<Record> {
-    let Ok(v) = serde_json::from_str::<Value>(line) else {
-        return Vec::new();
-    };
-    if source == Source::Session && v["isSidechain"].as_bool() == Some(true) {
-        return Vec::new();
+/// Parses the lines of one transcript in order. A typed skill takes two
+/// lines, the slash command and then the skill body Claude Code loads for
+/// it, so the parser remembers the last command.
+pub struct Parser {
+    source: Source,
+    command: Option<Command>,
+}
+
+/// A slash command, waiting for the skill body that makes it a skill.
+/// Built-in commands such as `/model` never get one.
+struct Command {
+    uuid: String,
+    name: String,
+    ts: Ts,
+}
+
+/// How a skill body starts, for a typed skill and for a `Skill` tool call.
+const SKILL_BODY: &str = "Base directory for this skill:";
+
+impl Parser {
+    pub fn new(source: Source) -> Self {
+        Parser { source, command: None }
     }
-    match v["type"].as_str() {
-        Some("assistant") => parse_assistant(&v),
-        Some("user") => parse_user(&v),
-        Some("ai-title") => v["aiTitle"]
-            .as_str()
-            .map(|t| Record::Title(t.to_owned()))
-            .into_iter()
-            .collect(),
-        _ => Vec::new(),
+
+    /// Lines of other types, malformed lines and sidechain lines in a
+    /// session transcript yield nothing.
+    pub fn line(&mut self, line: &str) -> Vec<Record> {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return Vec::new();
+        };
+        if self.source == Source::Session && v["isSidechain"].as_bool() == Some(true) {
+            return Vec::new();
+        }
+        match v["type"].as_str() {
+            Some("assistant") => parse_assistant(&v),
+            Some("user") => self.parse_user(&v),
+            Some("ai-title") => v["aiTitle"]
+                .as_str()
+                .map(|t| Record::Title(t.to_owned()))
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        }
     }
+
+    fn parse_user(&mut self, v: &Value) -> Vec<Record> {
+        let Some(ts) = timestamp(v) else {
+            return Vec::new();
+        };
+        let message = &v["message"];
+        let results: Vec<Record> = blocks(message)
+            .filter(|b| b["type"] == "tool_result")
+            .filter_map(|b| {
+                Some(Record::ToolResult {
+                    id: b["tool_use_id"].as_str()?.to_owned(),
+                    ts,
+                    is_error: b["is_error"].as_bool().unwrap_or(false),
+                })
+            })
+            .collect();
+        if !results.is_empty() {
+            return results;
+        }
+        let text = texts(message).next().unwrap_or("");
+
+        // Skill bodies, command prompts and compaction summaries are written
+        // as user lines. A skill body that answers the last command line makes
+        // that command a typed skill; one for a `Skill` tool call answers the
+        // assistant line instead.
+        if v["isMeta"].as_bool() == Some(true) {
+            let answers = |c: &Command| v["parentUuid"].as_str() == Some(c.uuid.as_str());
+            if text.starts_with(SKILL_BODY) && self.command.as_ref().is_some_and(answers) {
+                return self.command.take().map(Command::typed).into_iter().collect();
+            }
+            return Vec::new();
+        }
+        if v["isCompactSummary"].as_bool() == Some(true) {
+            return Vec::new();
+        }
+
+        if text.starts_with("[Request interrupted") {
+            return vec![Record::Interrupt { ts }];
+        }
+        let mut records = Vec::new();
+        if let Some(name) = command_name(text) {
+            let command = Command {
+                uuid: v["uuid"].as_str().unwrap_or("").to_owned(),
+                name: name.to_owned(),
+                ts,
+            };
+            if texts(message).any(|t| t.contains(SKILL_BODY)) {
+                records.push(command.typed());
+            } else {
+                self.command = Some(command);
+            }
+        }
+        let human = match v["origin"]["kind"].as_str() {
+            Some(kind) => kind == "human",
+            // Transcripts from before `origin` existed: drop the lines Claude Code
+            // writes itself and local commands that never reach the model.
+            None => !["<task-notification>", "<local-command-", "<command-name>"]
+                .iter()
+                .any(|prefix| text.starts_with(prefix)),
+        };
+        if human {
+            records.push(Record::Lap { ts });
+        }
+        records
+    }
+}
+
+impl Command {
+    fn typed(self) -> Record {
+        Record::SkillUse {
+            name: self.name,
+            how: SkillStart::Typed,
+            ts: self.ts,
+        }
+    }
+}
+
+/// The text of a message: its content when that is a string, else its text
+/// blocks.
+fn texts(message: &Value) -> impl Iterator<Item = &str> {
+    message["content"]
+        .as_str()
+        .into_iter()
+        .chain(blocks(message).filter_map(|b| b["text"].as_str()))
+}
+
+/// The command of a slash-command line, without its `/`: `pstack:bro` for
+/// `<command-message>…</command-message><command-name>/pstack:bro</command-name>`.
+fn command_name(text: &str) -> Option<&str> {
+    if !text.starts_with("<command-") {
+        return None;
+    }
+    let (_, rest) = text.split_once("<command-name>")?;
+    let (name, _) = rest.split_once("</command-name>")?;
+    Some(name.trim().trim_start_matches('/')).filter(|name| !name.is_empty())
 }
 
 fn timestamp(v: &Value) -> Option<Ts> {
@@ -155,6 +290,7 @@ fn parse_assistant(v: &Value) -> Vec<Record> {
                 message["stop_reason"].as_str(),
                 Some("end_turn" | "stop_sequence" | "max_tokens" | "refusal")
             ),
+            skill: v["attributionSkill"].as_str().map(str::to_owned),
         });
     }
 
@@ -166,50 +302,18 @@ fn parse_assistant(v: &Value) -> Vec<Record> {
                 summary: summarize(name, &block["input"]),
                 ts,
             });
+            if name == "Skill"
+                && let Some(skill) = block["input"]["skill"].as_str()
+            {
+                records.push(Record::SkillUse {
+                    name: skill.to_owned(),
+                    how: SkillStart::Model { tool_use_id: id.to_owned() },
+                    ts,
+                });
+            }
         }
     }
     records
-}
-
-fn parse_user(v: &Value) -> Vec<Record> {
-    let Some(ts) = timestamp(v) else {
-        return Vec::new();
-    };
-    let message = &v["message"];
-    let results: Vec<Record> = blocks(message)
-        .filter(|b| b["type"] == "tool_result")
-        .filter_map(|b| {
-            Some(Record::ToolResult {
-                id: b["tool_use_id"].as_str()?.to_owned(),
-                ts,
-                is_error: b["is_error"].as_bool().unwrap_or(false),
-            })
-        })
-        .collect();
-    if !results.is_empty() {
-        return results;
-    }
-    // Skill bodies and compaction summaries are written as user lines.
-    if v["isMeta"].as_bool() == Some(true) || v["isCompactSummary"].as_bool() == Some(true) {
-        return Vec::new();
-    }
-
-    let text = message["content"]
-        .as_str()
-        .or_else(|| blocks(message).find_map(|b| b["text"].as_str()))
-        .unwrap_or("");
-    if text.starts_with("[Request interrupted") {
-        return vec![Record::Interrupt { ts }];
-    }
-    let human = match v["origin"]["kind"].as_str() {
-        Some(kind) => kind == "human",
-        // Transcripts from before `origin` existed: drop the lines Claude Code
-        // writes itself and local commands that never reach the model.
-        None => !["<task-notification>", "<local-command-", "<command-name>"]
-            .iter()
-            .any(|prefix| text.starts_with(prefix)),
-    };
-    if human { vec![Record::Lap { ts }] } else { Vec::new() }
 }
 
 const SUMMARY_MAX: usize = 120;
@@ -347,21 +451,27 @@ fn crew_transcripts(subagents: &Path) -> io::Result<Vec<(String, PathBuf)>> {
 struct FileTail {
     path: PathBuf,
     offset: u64,
+    parser: Parser,
 }
 
 impl FileTail {
-    fn new(path: PathBuf) -> Self {
-        FileTail { path, offset: 0 }
+    fn new(path: PathBuf, source: Source) -> Self {
+        FileTail {
+            path,
+            offset: 0,
+            parser: Parser::new(source),
+        }
     }
 
     /// The lines completed since the last read, parsed. True when the file
     /// shrank, so the records start over from its first line.
-    fn read(&mut self, source: Source) -> io::Result<(bool, Vec<Record>)> {
+    fn read(&mut self) -> io::Result<(bool, Vec<Record>)> {
         let mut file = File::open(&self.path)?;
         let len = file.metadata()?.len();
         let shrank = len < self.offset;
         if shrank {
             self.offset = 0;
+            self.parser = Parser::new(self.parser.source);
         }
         file.seek(SeekFrom::Start(self.offset))?;
         let mut buf = Vec::new();
@@ -374,7 +484,7 @@ impl FileTail {
         let records = buf[..complete]
             .split(|&b| b == b'\n')
             .filter_map(|line| std::str::from_utf8(line).ok())
-            .flat_map(|line| parse_line(line, source))
+            .flat_map(|line| self.parser.line(line))
             .collect();
         Ok((shrank, records))
     }
@@ -390,14 +500,15 @@ impl FileTail {
         let hit = fs::read(&file)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Cached>(&bytes).ok())
-            .filter(|c| c.len == len && c.modified == modified);
+            .filter(|c| c.version == CACHE_VERSION && c.len == len && c.modified == modified);
         if let Some(hit) = hit {
             self.offset = hit.offset;
             return Ok((false, hit.records));
         }
 
-        let (shrank, records) = self.read(Source::Subagent)?;
+        let (shrank, records) = self.read()?;
         let cached = Cached {
+            version: CACHE_VERSION,
             len,
             modified,
             offset: self.offset,
@@ -421,8 +532,14 @@ pub fn cache_dir() -> Option<PathBuf> {
     Some(base.join("pitwall"))
 }
 
+/// The shape of the cached records. Raise it whenever `Record` changes, so
+/// a file an older pitwall wrote is parsed again rather than misread. Files
+/// from before the version existed lack the field and fail to parse.
+const CACHE_VERSION: u32 = 2;
+
 #[derive(Serialize, Deserialize)]
 struct Cached {
+    version: u32,
     len: u64,
     modified: std::time::SystemTime,
     offset: u64,
@@ -494,7 +611,7 @@ impl Tail {
         let newest = newest_transcript(&self.dir)?;
         let mut restarted = false;
         if newest.as_deref() != self.session() {
-            self.session = newest.map(FileTail::new);
+            self.session = newest.map(|path| FileTail::new(path, Source::Session));
             restarted = true;
         }
         let Some(session) = &mut self.session else {
@@ -504,7 +621,7 @@ impl Tail {
                 crew: Vec::new(),
             });
         };
-        let (shrank, records) = session.read(Source::Session)?;
+        let (shrank, records) = session.read()?;
         restarted |= shrank;
         if restarted {
             self.crew.clear();
@@ -514,10 +631,13 @@ impl Tail {
         let mut crew = Vec::new();
         for (id, path) in crew_transcripts(&subagents)? {
             let meta = read_meta(&subagents.join(format!("agent-{id}.meta.json")));
-            let tail = self.crew.entry(id.clone()).or_insert_with(|| FileTail::new(path));
+            let tail = self
+                .crew
+                .entry(id.clone())
+                .or_insert_with(|| FileTail::new(path, Source::Subagent));
             let read = match &self.cache {
                 Some(cache) if meta.finished && tail.offset == 0 => tail.read_cached(cache),
-                _ => tail.read(Source::Subagent),
+                _ => tail.read(),
             };
             let (restarted, records) = match read {
                 Ok(read) => read,
@@ -611,8 +731,8 @@ mod tests {
     #[test]
     fn sidechain_lines_count_only_in_a_subagent_transcript() {
         let line = r#"{"type":"assistant","isSidechain":true,"timestamp":"2026-01-01T10:00:00Z","requestId":"r1","message":{"usage":{"output_tokens":7},"content":[]}}"#;
-        assert!(parse_line(line, Source::Session).is_empty());
-        match parse_line(line, Source::Subagent).as_slice() {
+        assert!(Parser::new(Source::Session).line(line).is_empty());
+        match Parser::new(Source::Subagent).line(line).as_slice() {
             [Record::Request { request_id, usage, .. }] => {
                 assert_eq!((request_id.as_str(), usage.output), ("r1", 7));
             }
@@ -734,6 +854,79 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_skill_pairs_with_a_body_that_arrives_in_a_later_poll() {
+        let dir = scratch_dir("typed-split");
+        let file = dir.join("s.jsonl");
+        append(
+            &file,
+            concat!(
+                r#"{"type":"user","uuid":"u1","timestamp":"2026-01-01T10:00:00Z","origin":{"kind":"human"},"message":{"content":"<command-message>pstack:bro</command-message>\n<command-name>/pstack:bro</command-name>"}}"#,
+                "\n"
+            ),
+        );
+        let mut t = Tail::new(dir.clone());
+        let ts: Ts = "2026-01-01T10:00:00Z".parse().unwrap();
+        assert_eq!(t.poll().unwrap().records, [Record::Lap { ts }]);
+
+        append(
+            &file,
+            concat!(
+                r#"{"type":"user","uuid":"u2","parentUuid":"u1","isMeta":true,"timestamp":"2026-01-01T10:00:00Z","message":{"content":[{"type":"text","text":"Base directory for this skill: /skills/bro\n\n# Bro"}]}}"#,
+                "\n"
+            ),
+        );
+        assert_eq!(
+            t.poll().unwrap().records,
+            [Record::SkillUse { name: "pstack:bro".into(), how: SkillStart::Typed, ts }]
+        );
+    }
+
+    #[test]
+    fn a_cache_file_from_an_older_pitwall_is_parsed_again() {
+        let dir = scratch_dir("cache-version");
+        let cache = dir.join("cache");
+        let project = dir.join("project");
+        let subagents = project.join("s1").join("subagents");
+        fs::create_dir_all(&subagents).unwrap();
+        append(&project.join("s1.jsonl"), &format!("{PROMPT}\n"));
+        let transcript = subagents.join("agent-a1.jsonl");
+        append(
+            &transcript,
+            concat!(
+                r#"{"type":"assistant","isSidechain":true,"attributionSkill":"pdf","timestamp":"2026-01-01T10:00:01Z","requestId":"r1","message":{"usage":{"output_tokens":5},"content":[]}}"#,
+                "\n"
+            ),
+        );
+        append(&subagents.join("agent-a1.meta.json"), r#"{"finished":true}"#);
+
+        // What pitwall wrote before skills: no version, no skill, and here a
+        // different output so a hit would show.
+        let meta = fs::metadata(&transcript).unwrap();
+        let old = serde_json::json!({
+            "len": meta.len(),
+            "modified": meta.modified().unwrap(),
+            "offset": meta.len(),
+            "records": [{ "Request": {
+                "request_id": "r1", "ts": "2026-01-01T10:00:01Z", "model": null, "turn_ended": false,
+                "usage": { "input": 0, "output": 99, "cache_read": 0, "cache_write": 0, "thinking": 0 },
+            } }],
+        });
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join(format!("{}.json", slug(&transcript))), old.to_string()).unwrap();
+
+        let read = || {
+            let mut tail = Tail::new(project.clone()).with_cache(Some(cache.clone()));
+            tail.poll().unwrap().crew.remove(0).records
+        };
+        for _ in 0..2 {
+            match read().as_slice() {
+                [Record::Request { usage, skill, .. }] => assert_eq!((usage.output, skill.as_deref()), (5, Some("pdf"))),
+                other => panic!("expected one request, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn a_new_session_drops_the_old_crew() {
         let dir = scratch_dir("crew-switch");
         append(&dir.join("old.jsonl"), &format!("{PROMPT}\n"));
@@ -763,7 +956,7 @@ mod tests {
             let line = format!(
                 r#"{{"type":"assistant","timestamp":"2026-01-01T10:00:00Z","message":{{"content":[{{"type":"tool_use","id":"t","name":"{name}","input":{input}}}]}}}}"#
             );
-            match parse_line(&line, Source::Session).pop() {
+            match Parser::new(Source::Session).line(&line).into_iter().next() {
                 Some(Record::ToolCall { summary, .. }) => summary,
                 other => panic!("expected a tool call, got {other:?}"),
             }

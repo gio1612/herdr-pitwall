@@ -627,7 +627,7 @@ fn race_clock(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transcript::{Source, Tail, parse_line};
+    use crate::transcript::{Parser, Source, Tail};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -644,7 +644,8 @@ mod tests {
     fn session() -> Team {
         let mut team = Team::default();
         let lines = include_str!("../tests/fixtures/session.jsonl").lines();
-        for record in lines.flat_map(|line| parse_line(line, Source::Session)) {
+        let mut parser = Parser::new(Source::Session);
+        for record in lines.flat_map(|line| parser.line(line)) {
             team.car.apply(record);
         }
         team
