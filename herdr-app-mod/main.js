@@ -1,0 +1,384 @@
+// Pitwall: F1 pitwall telemetry for the Claude Code session in one folder.
+// Every number comes from `pitwall snapshot --json`; this file only draws it.
+
+import { View, div } from "gpui-kit";
+import { v_flex, h_flex } from "gpui-base";
+import { exec, focused, panes, spaces, home, props, settings, theme } from "herdr";
+
+const PITWALL = "/home/gio1612/Projects/pitwall/target/release/pitwall";
+const POLL_MS = 1500;
+
+// Timing-screen accents. Surfaces and text come from the theme.
+const RED = "#e10600";
+const PURPLE = "#b266ff";
+const GREEN = "#00d664";
+const YELLOW = "#ffd600";
+const TRACE = "#00c8dc";
+const HARD = "#f0f0f0";
+
+const TOWER_ROWS = 10;
+
+// The feed is one of:
+//   { kind: "wait" }             before pitwall first answers
+//   { kind: "live", data }       data is one `pitwall snapshot --json` object
+//   { kind: "no_session" }       the folder has no Claude Code session yet
+//   { kind: "error", message }   pitwall failed or printed something unreadable
+function read({ code, stdout, stderr }) {
+  if (code !== 0) return { kind: "error", message: stderr.trim() || `pitwall exited with code ${code}` };
+  let data;
+  try {
+    data = JSON.parse(stdout);
+  } catch (e) {
+    return { kind: "error", message: `pitwall printed something other than JSON: ${e.message}` };
+  }
+  if (data?.session === null) return { kind: "no_session" };
+  const whole = data?.session && data.car_state && data.context && data.totals
+    && [data.output_per_minute, data.tools, data.radio].every(Array.isArray);
+  return whole ? { kind: "live", data } : { kind: "error", message: "pitwall's JSON lacks fields; rebuild pitwall" };
+}
+
+// MCP tools carry a `mcp__server__tool` prefix too long for a pane.
+const toolLabel = (name) => (name.startsWith("mcp__") ? name.split("__").at(-1) : name);
+
+function tokens(n) {
+  if (n < 1e3) return String(n);
+  if (n < 1e5) return `${(n / 1e3).toFixed(1)}k`;
+  if (n < 1e6) return `${(n / 1e3).toFixed(0)}k`;
+  return `${(n / 1e6).toFixed(2)}M`;
+}
+
+const pad2 = (n) => String(n).padStart(2, "0");
+
+// At most seven characters, so a time column never overflows: 0.25s, 10.8s,
+// 1:23.4, 12m05s, 9h22m.
+function lapTime(ms) {
+  if (ms == null) return "-";
+  if (ms < 10000) return `${(ms / 1000).toFixed(2)}s`;
+  if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
+  const s = Math.floor(ms / 1000);
+  if (s < 600) return `${Math.floor(s / 60)}:${pad2(s % 60)}.${Math.floor((ms % 1000) / 100)}`;
+  if (s < 3600) return `${Math.floor(s / 60)}m${pad2(s % 60)}s`;
+  return `${Math.floor(s / 3600)}h${pad2(Math.floor(s / 60) % 60)}m`;
+}
+const raceClock = (secs) => `${pad2(Math.floor(secs / 3600))}:${pad2(Math.floor(secs / 60) % 60)}:${pad2(secs % 60)}`;
+
+function since(minutes) {
+  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 48 * 60) return `${Math.floor(minutes / 60)}h`;
+  return `${Math.floor(minutes / (24 * 60))}d`;
+}
+
+function light(feed, t) {
+  if (feed.kind === "wait") return { color: t.dim, label: "CONNECTING", live: false };
+  if (feed.kind !== "live") return { color: RED, label: "NO SIGNAL", live: false };
+  const car = feed.data.car_state;
+  if (car.kind === "thinking") return { color: GREEN, label: "THINKING", live: true };
+  if (car.kind === "tool") return { color: YELLOW, label: `TOOL ${toolLabel(car.tool)}`, live: true };
+  if (car.kind === "parked") return { color: t.dim, label: `PARKED · ${since(car.idle_minutes)} ago`, live: false };
+  return { color: t.dim, label: "IDLE", live: false };
+}
+
+// A tool's latest time: purple for its best, green when no slower than its average.
+function sector(tool) {
+  if (tool.best) return PURPLE;
+  if (tool.last_ms != null && tool.avg_ms != null && tool.last_ms <= tool.avg_ms) return GREEN;
+  return YELLOW;
+}
+
+const RADIO = {
+  ok: { label: "OK", color: GREEN },
+  error: { label: "ERR", color: RED },
+  in_flight: { label: "RUN", color: YELLOW },
+  dnf: { label: "DNF", color: null },
+};
+
+export default class Pitwall extends View {
+  init(_props, cx) {
+    // A `cwd` prop, else the folder of the terminal this pane was split from,
+    // read once: focus moving later, onto this pane too, must not retarget it.
+    // A copy that restarts (an app start, a saved mod) while a mod pane has
+    // focus takes the agent terminal in the focused tab, else any terminal there.
+    const f = focused();
+    const tab = panes().filter((p) => p.tab === f?.tab && p.terminal && p.cwd);
+    const terminal = tab.find((p) => p.program?.agent) ?? tab[0];
+    const space = spaces().find((s) => s.id === f?.space);
+    this.dir = props()?.cwd || f?.cwd || terminal?.cwd || space?.folder || home();
+    this.feed = { kind: "wait" };
+    this.seen = null;
+    this.busy = false;
+    this.size = { width: 420, height: 900 };
+    this.poll(cx);
+    cx.timer.every(POLL_MS, (cx) => this.poll(cx));
+  }
+
+  poll(cx) {
+    if (this.busy) return;
+    this.busy = true;
+    cx.spawn(async (cx) => {
+      let seen;
+      let feed;
+      try {
+        const r = await exec(PITWALL, ["snapshot", "--cwd", this.dir, "--json"]);
+        seen = `${r.code}\n${r.stdout}\n${r.stderr}`;
+        feed = seen === this.seen ? null : read(r);
+      } catch (e) {
+        seen = `rejected\n${e?.message ?? e}`;
+        feed = seen === this.seen ? null : { kind: "error", message: String(e?.message ?? e) };
+      }
+      this.busy = false;
+      // An unchanged answer needs no redraw: an idle session prints the same object.
+      if (!feed) return;
+      this.seen = seen;
+      this.feed = feed;
+      cx.notify();
+    });
+  }
+
+  render(cx) {
+    const t = theme();
+    const { font_family: mono, zoom } = settings();
+    const num = (el) => (mono ? el.font_family(mono) : el);
+    // on_size_change reports window pixels; element sizes here are scaled by
+    // the zoom, so the breakpoints below compare in element units.
+    const width = this.size.width / (zoom || 1);
+    const height = this.size.height / (zoom || 1);
+    const root = v_flex()
+      .id("root")
+      .size_full()
+      .min_h(0)
+      .overflow_hidden()
+      .bg(t.background)
+      .text_color(t.foreground)
+      .text_size(12)
+      .on_size_change((size, cx) => {
+        this.size = size;
+        cx.notify();
+      })
+      .child(this.header(t, num, width));
+    if (this.feed.kind !== "live") return root.child(this.noSignal(t, num));
+    const d = this.feed.data;
+    // Height budget: header 75, gauges 53, telemetry 132 with its chart or 64
+    // without, tower chrome 46, and four radio rows under their header 102.
+    const chart = height >= 520;
+    const towerRows = Math.min(TOWER_ROWS, Math.floor((height - 75 - 53 - (chart ? 132 : 64) - 46 - 102) / 20));
+    return root
+      .child(this.gauges(t, num, d, width))
+      .child(this.telemetry(t, num, d, width, chart))
+      .when(towerRows >= 3, (el) => el.child(this.tower(t, num, d, width, towerRows)))
+      .child(this.radio(t, num, d, width));
+  }
+
+  header(t, num, width) {
+    const { color, label, live } = light(this.feed, t);
+    const d = this.feed.kind === "live" ? this.feed.data : null;
+    const h = home();
+    const folder = this.dir.startsWith(h) ? `~${this.dir.slice(h.length)}` : this.dir;
+    // Narrow, the lap and clock leave the status row for one of their own and
+    // the model goes, so the state label keeps its room.
+    const narrow = width < 280;
+    const lap = () => h_flex().flex_none().gap(4).items_center()
+      .child(div().text_size(10).text_color(t.dim).child("LAP"))
+      .child(num(div().text_size(12).font_bold()).child(String(d.laps)));
+    const clock = () => num(div().flex_none().text_size(12.5).font_bold().text_color(YELLOW)).child(raceClock(d.clock_seconds));
+    return v_flex()
+      .flex_none()
+      .px(10)
+      .pt(8)
+      .pb(7)
+      .gap(4)
+      .border_b(1)
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .gap(8)
+          .items_center()
+          .child(div().flex_none().px(6).h(18).flex().items_center().rounded(2).bg(RED)
+            .text_size(11).font_bold().italic().text_color("#ffffff").child("PITWALL"))
+          .child(div().flex_none().size(8).rounded(4).bg(color)
+            .when(live, (el) => el.loop("opacity", { from: 0.15, to: 1, period: 1000 })))
+          .child(div().min_w(0).truncate().text_size(11.5).font_bold().text_color(color).child(label))
+          .when(Boolean(d) && !narrow, (el) => el.child(div().flex_1()).child(lap()).child(clock())),
+      )
+      .when(Boolean(d) && narrow, (el) => el.child(h_flex().items_center().child(lap()).child(div().flex_1()).child(clock())))
+      .when(Boolean(d), (el) => el.child(
+        h_flex()
+          .gap(8)
+          .items_center()
+          .child(div().flex_1().min_w(0).truncate().text_size(13).font_semibold().child(d.session.title ?? "untitled session"))
+          .when(!narrow, (el) => el.child(num(div().flex_none().text_size(11).text_color(TRACE)).child(d.session.model ?? "-"))),
+      ))
+      .child(num(div().text_size(10.5).text_color(t.dim).overflow_hidden().whitespace_nowrap().text_ellipsis_start()).child(folder));
+  }
+
+  noSignal(t, num) {
+    const waiting = this.feed.kind === "wait";
+    return v_flex()
+      .flex_1()
+      .min_h(0)
+      .px(16)
+      .gap(8)
+      .items_center()
+      .justify_center()
+      .child(div().text_size(20).font_bold().italic().text_color(waiting ? t.dim : RED).child(waiting ? "CONNECTING" : "NO SIGNAL"))
+      .when(!waiting, (el) => el
+        .child(div().text_size(12).text_color(t.muted).child("Waiting for a Claude Code session in"))
+        .child(num(div().text_size(12).text_center()).child(this.dir)))
+      .when(this.feed.kind === "error", (el) => el
+        .child(num(div().mt(6).px(8).py(6).rounded(4).bg(RED + "1f").text_size(11).text_color(RED)).child(this.feed.message)));
+  }
+
+  section(t, title, note) {
+    return h_flex()
+      .flex_none()
+      .h(22)
+      .pr(10)
+      .gap(7)
+      .items_center()
+      .bg(t.foreground + "0f")
+      .child(div().flex_none().w(3).h_full().bg(RED))
+      .child(div().flex_none().text_size(11).font_bold().italic().child(title))
+      .child(div().flex_1().min_w(0).truncate().text_right().text_size(10.5).text_color(t.dim).child(note));
+  }
+
+  bar(t, ratio, color) {
+    const pct = Math.round(Math.min(1, Math.max(0, ratio)) * 1000) / 10;
+    return div().flex_1().min_w(0).h(9).rounded(2).bg(t.foreground + "17")
+      .child(div().h_full().w(`${pct}%`).rounded(2).bg(color));
+  }
+
+  gauge(t, label, bar, readout, wide) {
+    return h_flex().h(18).gap(8).items_center()
+      .child(div().flex_none().w(42).text_size(10.5).font_bold().text_color(t.muted).child(label))
+      .child(bar)
+      .child(h_flex().flex_none().w(wide ? 118 : 64).gap(6).items_center().justify_end().children(readout));
+  }
+
+  gauges(t, num, d, width) {
+    const fill = d.context.used / d.context.limit;
+    const fuel = fill >= 0.8 ? RED : fill >= 0.5 ? YELLOW : GREEN;
+    const hit = d.cache_hit;
+    // The bar shows health (a warm cache is good, so green); the chip is the
+    // tyre compound, soft being the fast tyre as a warm cache is.
+    const [compound, chip, ink, health] = hit == null || hit < 0.5
+      ? ["H", HARD, "#111111", RED]
+      : hit < 0.8 ? ["M", YELLOW, "#111111", YELLOW] : ["S", RED, "#ffffff", GREEN];
+    const wide = width >= 300;
+    return v_flex()
+      .flex_none()
+      .px(10)
+      .py(7)
+      .gap(3)
+      .child(this.gauge(t, "FUEL", this.bar(t, fill, fuel), [
+        num(div().text_size(12).font_bold().text_color(fuel)).child(`${Math.round(fill * 100)}%`),
+        wide ? num(div().text_size(10.5).text_color(t.dim)).child(`${tokens(d.context.used)}/${tokens(d.context.limit)}`) : null,
+      ].filter(Boolean), wide))
+      .child(this.gauge(t, "TYRES", this.bar(t, hit ?? 0, health), [
+        num(div().text_size(12).font_bold().text_color(health)).child(hit == null ? "--%" : `${Math.round(hit * 100)}%`),
+        wide ? div().text_size(10.5).text_color(t.dim).child("cache") : null,
+        div().flex_none().size(16).rounded(8).flex().items_center().justify_center().bg(chip)
+          .text_size(9.5).font_bold().text_color(ink).child(compound),
+      ].filter(Boolean), wide));
+  }
+
+  telemetry(t, num, d, width, chart) {
+    const minutes = width >= 260 ? 60 : 30;
+    const series = d.output_per_minute.slice(-minutes);
+    const peak = Math.max(0, ...series);
+    const sum = d.totals;
+    const cells = [
+      ["INPUT", sum.input],
+      ["OUTPUT", sum.output],
+      ["C.READ", sum.cache_read],
+      ["C.WRITE", sum.cache_write],
+      ["THINK", sum.thinking],
+    ].map(([label, value]) => v_flex().flex_1().min_w(0)
+      .child(div().whitespace_nowrap().text_size(9.5).text_color(t.dim).child(label))
+      .child(num(div().whitespace_nowrap().text_size(13).font_bold()).child(tokens(value))));
+    // Five across, or three then two under them when narrow; empty cells keep the columns.
+    const perRow = width >= 330 ? 5 : 3;
+    const rows = [];
+    for (let i = 0; i < cells.length; i += perRow) {
+      const row = cells.slice(i, i + perRow);
+      while (row.length < perRow) row.push(div().flex_1());
+      rows.push(h_flex().children(row));
+    }
+    const H = 46;
+    return v_flex()
+      .flex_none()
+      .child(this.section(t, "TELEMETRY", `out tok/min · ${minutes}m · peak ${tokens(peak)}`))
+      .when(chart, (el) => el
+        .child(h_flex().px(10).pt(8).h(H + 8).items_end().gap(1).children(series.map((v, i) => div()
+          .flex_1()
+          .h(v > 0 ? Math.max(2, Math.round((v / peak) * H)) : 1)
+          .bg(v > 0 ? (i === series.length - 1 ? TRACE : TRACE + "b0") : t.foreground + "26"))))
+        .child(h_flex().px(10).pt(2).justify_between().text_size(9.5).text_color(t.dim)
+          .child(div().child(`-${minutes}m`)).child(div().child("now"))))
+      .child(v_flex().px(10).pt(6).pb(8).gap(4).children(rows));
+  }
+
+  tower(t, num, d, width, maxRows) {
+    // Columns go as the pane narrows: MAX, LAST, then AVG and the position.
+    const showMax = width >= 370;
+    const showLast = width >= 310;
+    const showAvg = width >= 250;
+    const calls = d.tools.reduce((n, tool) => n + tool.calls, 0);
+    const cell = (w, el) => el.flex_none().w(w).text_right().whitespace_nowrap();
+    const head = h_flex().h(18).px(10).gap(6).items_center().text_size(9.5).text_color(t.dim)
+      .when(showAvg, (el) => el.child(cell(16, div()).child("P")))
+      .child(div().flex_1().min_w(0).truncate().child("TOOL"))
+      .child(cell(38, div()).child("CALLS"))
+      .child(cell(26, div()).child("ERR"))
+      .when(showLast, (el) => el.child(cell(50, div()).child("LAST")))
+      .when(showAvg, (el) => el.child(cell(50, div()).child("AVG")))
+      .when(showMax, (el) => el.child(cell(50, div()).child("MAX")));
+    const shown = d.tools.slice(0, maxRows);
+    const rows = shown.map((tool, i) => {
+      const running = tool.in_flight > 0;
+      return h_flex().h(20).px(10).gap(6).items_center()
+        .when(i % 2 === 1, (el) => el.bg(t.foreground + "08"))
+        .when(showAvg, (el) => el.child(num(cell(16, div()).text_size(11).text_color(t.dim)).child(String(i + 1))))
+        .child(h_flex().flex_1().min_w(0).gap(4).items_center()
+          .when(running, (el) => el.child(div().flex_none().text_size(9).text_color(YELLOW).child("▶")))
+          .child(div().min_w(0).truncate().font_semibold().text_color(running ? YELLOW : t.foreground).child(toolLabel(tool.name))))
+        .child(num(cell(38, div())).child(String(tool.calls)))
+        .child(num(cell(26, div())).text_color(tool.errors > 0 ? RED : t.dim).when(tool.errors > 0, (el) => el.font_bold()).child(String(tool.errors)))
+        .when(showLast, (el) => el.child(num(cell(50, div())).text_color(tool.last_ms == null ? t.dim : sector(tool)).child(lapTime(tool.last_ms))))
+        .when(showAvg, (el) => el.child(num(cell(50, div())).child(lapTime(tool.avg_ms))))
+        .when(showMax, (el) => el.child(num(cell(50, div())).text_color(t.muted).child(lapTime(tool.max_ms))));
+    });
+    const hidden = d.tools.length - shown.length;
+    return v_flex()
+      .flex_none()
+      .child(this.section(t, "TIMING TOWER", `${calls} calls · ${d.tools.length} tools`))
+      .when(d.tools.length === 0, (el) => el.child(div().px(10).py(6).text_color(t.dim).child("No tool calls yet")))
+      .when(d.tools.length > 0, (el) => el.child(head).children(rows))
+      .when(hidden > 0, (el) => el.child(div().px(10).h(18).text_size(10.5).text_color(t.dim).child(`+${hidden} more`)))
+      .child(div().h(6));
+  }
+
+  radio(t, num, d, width) {
+    // The time goes first as the pane narrows, then the duration.
+    const showTime = width >= 330;
+    const showDuration = width >= 250;
+    // As wide as the longest tool name shown, about 7 units a letter.
+    const longest = Math.max(0, ...d.radio.map((call) => toolLabel(call.tool).length));
+    const toolWidth = Math.min(96, Math.max(36, longest * 7 + 4));
+    const rows = d.radio.map((call, i) => {
+      const status = RADIO[call.status] ?? RADIO.dnf;
+      const running = call.status === "in_flight";
+      return h_flex().h(20).px(10).gap(6).items_center()
+        .when(i % 2 === 1, (el) => el.bg(t.foreground + "08"))
+        .when(showTime, (el) => el.child(num(div().flex_none().w(56).text_size(11).text_color(t.dim)).child(call.ts.slice(11, 19))))
+        .child(div().flex_none().w(toolWidth).truncate().font_semibold().child(toolLabel(call.tool)))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(call.summary || "·"))
+        .child(div().flex_none().w(28).text_right().text_size(10.5).font_bold().text_color(status.color ?? t.dim).child(status.label))
+        .when(showDuration, (el) => el.child(num(div().flex_none().w(50).text_right().whitespace_nowrap().text_size(11.5)).text_color(running ? YELLOW : t.foreground).child(lapTime(call.duration_ms))));
+    });
+    return v_flex()
+      .flex_1()
+      .min_h(0)
+      .child(this.section(t, "TEAM RADIO", "tool calls · newest first"))
+      .when(rows.length === 0, (el) => el.child(div().px(10).py(6).text_color(t.dim).child("Radio silence")))
+      .child(v_flex().id("radio").flex_1().min_h(0).pt(2).overflow_y_scrollbar().children(rows));
+  }
+}
