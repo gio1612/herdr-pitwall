@@ -11,7 +11,7 @@ Pitwall is a [herdr](https://herdr.dev) plugin that shows live telemetry for the
 | `TYRES` | Cache hit rate: cache reads over all input-side tokens. The bar is green at 80% or more, yellow at 50% or more, red below. The compound chip follows tyre compounds: soft (S) at 80% or more, medium (M) at 50% or more, hard (H) below. |
 | `TELEMETRY` | Output tokens per minute, and session totals for input, output, cache read, cache write, and thinking tokens. The totals cover the main session, called the car. With subagents, the crew's output stacks on the per-minute bars in a second colour, and a `CAR` / `CREW` / `TOTAL` line splits the output total. |
 | `PIT CREW` | One row per subagent, in the order they started: a status light for running, done, or parked, its task, model and effort, output and cache-read tokens, tool calls, errors, and clock. The section shows only when the session has subagents. |
-| `STRATEGY` | One row per skill, most output first: the skill with its plugin as a dim tag, how it started (`typed` by the human or called by the `model`, with `✗` for failed calls), its requests, its output tokens, and its share of all output. The share bar splits into car and crew. `▶` marks the skill of the car's latest request while the car runs. The section shows only when a skill ran. |
+| `STRATEGY` | One row per skill, most output first: the skill with its plugin as a dim tag, how it started, its requests, its output tokens, and its share of all output. A skill starts when the human types it (`typed`), the model calls it (`model`, with `✗` for failed calls), or an agent reads its files (`read`). A narrow pane names only the kinds that started the skill. The share bar splits into car and crew. `▶` marks the skill of the car's latest request while the car runs. The section shows only when a skill ran. |
 | `TIMING TOWER` | Tools ranked by calls, with errors and the last, average, and maximum duration. The last time is purple for the tool's best, green when it is no slower than average, and yellow when it is slower. `▶` marks a running tool. |
 | `TEAM RADIO` | The last 50 tool calls, newest first, with their target, status (`RUN`, `OK`, `ERR`, or `DNF`), and duration. |
 
@@ -19,11 +19,23 @@ Pitwall reads the transcripts that Claude Code writes to `~/.claude/projects/<fo
 
 Subagents write their own transcripts to `<session>/subagents/agent-<id>.jsonl`, with an `agent-<id>.meta.json` beside each that gives its task, model, effort, and whether it finished. Pitwall reads both and picks up new subagents while the session runs. It keeps the parsed records of each finished subagent in `$XDG_CACHE_HOME/pitwall`, or `~/.cache/pitwall`, until its transcript changes, so the app mod does not parse megabytes of finished work every 1.5 seconds. A cache file from an older pitwall version is parsed again. Deleting the folder is safe. Its crew numbers are sums over every request. Claude Code's own "subagent tokens" figure is about the subagent's final context size, so it is much smaller than Pitwall's sum.
 
-Pitwall finds skills in three kinds of transcript lines:
+Pitwall finds skills in four kinds of transcript lines:
 
 - A typed skill. The human types a slash command, such as `/pstack:poteto-mode`. Claude Code writes the command line, then a skill body line that starts with `Base directory for this skill:` and names the command line in `parentUuid`. Built-in commands, such as `/model` and `/init`, get no skill body and do not count.
 - A model call. The model calls the `Skill` tool with the skill name in `input.skill`. A tool result with `is_error` counts as a failed call.
+- A read. The model calls the `Read` tool, or `NotebookRead`, on a file in a skill's folder. Subagents that follow pstack load skills this way, because the `Skill` tool refuses most pstack skills.
 - A credited request. Claude Code writes the skill that a request runs under in `attributionSkill` on each assistant line. Pitwall adds each request's tokens to that skill once, from the main session and from subagents, and keeps the subagents' part as crew output. A request without `attributionSkill` belongs to no skill.
+
+Pitwall names the skill of a read from the file's path, the way Claude Code names the skill, so that a read, a typed command, and a credited request of one skill share one row. The first `skills/<skill>` folder that matches a row decides:
+
+| Path | Skill |
+| --- | --- |
+| `…/plugins/cache/<marketplace>/<plugin>/<version>/skills/<skill>/…` | `<plugin>:<skill>` |
+| `…/plugins/marketplaces/<marketplace>/skills/<skill>/…` | `<skill>`. The path does not give the plugin's name. |
+| `…/plugins/…/<plugin>/skills/<skill>/…` | `<plugin>:<skill>` |
+| `…/.claude/skills/<skill>/…`, a user or project skill | `<skill>` |
+
+Every file in the folder counts for the skill: `SKILL.md`, and also files such as `worker.md` or `playbooks/feature.md`. Each file counts once per transcript, so a second read of a file in the same transcript adds nothing. A read counts when the model makes the call, also when the call fails. Pitwall does not parse `Bash` commands, so a skill file read with `cat`, `head`, or `sed` does not count. A command can name the file through a variable or a glob that only the shell resolves.
 
 The transcript does not record the model's context window. Pitwall assumes 200,000 tokens. Set `PITWALL_CONTEXT_LIMIT` to change it, for example to `1000000` for a 1M-context model.
 
@@ -104,7 +116,7 @@ To watch a fixed folder, give the pane a `cwd` prop: `"args": { "direction": "ri
 
 Without `--cwd`, pitwall uses `$PITWALL_CWD`, then the cwd of the focused herdr pane, then the current directory.
 
-Each object in `skills` has these fields. The array is sorted by `output`, most first.
+Each object in `skills` has these fields. The array is sorted by `output`, most first, then by starts, most first. The starts are `typed`, `model_calls`, and `reads` added together.
 
 | Field | Value |
 | --- | --- |
@@ -113,9 +125,12 @@ Each object in `skills` has these fields. The array is sorted by `output`, most 
 | `typed` | Starts as a slash command that the human typed. |
 | `model_calls` | Starts by the model's `Skill` tool. |
 | `errors` | Model calls whose result was an error. |
+| `reads` | Files of the skill's folder read with the `Read` tool. Each file counts once per transcript, in the main session and in each subagent. |
+| `read_files` | The distinct files behind `reads`. |
+| `read_by_crew` | Subagents that read a file of the skill. |
 | `requests` | Requests credited to the skill. |
 | `output` | Output tokens of those requests. |
 | `input_side` | Input, cache-read, and cache-write tokens of those requests. |
 | `crew_output` | The subagents' part of `output`. |
 | `share` | `output` divided by `grand_totals.output`, from 0 to 1. |
-| `first_ts`, `last_ts` | The first and the last start or credited request, as RFC 3339 in local time. |
+| `first_ts`, `last_ts` | The first and the last start or credited request, as RFC 3339 in local time. Every read call counts here, also a second read of a file. |
