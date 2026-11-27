@@ -221,12 +221,20 @@ export default class Pitwall extends View {
     // A crew adds 36 to telemetry for its output split, and its own section:
     // chrome 46 and 34 a row. Skills add chrome 46, 20 a row, and 18 for a
     // line that counts the rest.
+    // The tool tower is a core view: when room runs short, the crew and then
+    // the strategy list give up rows (down to 2 each) before the tower drops
+    // below 3. Cut lists show "+n earlier/more" lines, 18 each.
     const chart = height >= 520;
-    const crewRows = Math.min(CREW_ROWS, d.crew.length);
-    const crew = crewRows > 0 ? 36 + 46 + crewRows * 34 : 0;
-    const strategyRows = Math.min(STRATEGY_ROWS, d.skills.length);
-    const strategy = strategyRows > 0 ? 46 + strategyRows * 20 + (d.skills.length > strategyRows ? 18 : 0) : 0;
-    const towerRows = Math.min(TOWER_ROWS, Math.floor((height - 75 - 53 - (chart ? 132 : 64) - crew - strategy - 46 - 102) / 20));
+    let crewRows = Math.min(CREW_ROWS, d.crew.length);
+    let strategyRows = Math.min(STRATEGY_ROWS, d.skills.length);
+    const crewPx = (rows) => (rows > 0 ? 36 + 46 + rows * 34 + (d.crew.length > rows ? 18 : 0) : 0);
+    const strategyPx = (rows) => (rows > 0 ? 46 + rows * 20 + (d.skills.length > rows ? 18 : 0) : 0);
+    const towerFits = () => Math.floor((height - 75 - 53 - (chart ? 132 : 64) - crewPx(crewRows) - strategyPx(strategyRows) - 46 - 102) / 20);
+    while (towerFits() < 3 && (crewRows > 2 || strategyRows > 2)) {
+      if (crewRows > 2) crewRows -= 1;
+      else strategyRows -= 1;
+    }
+    const towerRows = Math.min(TOWER_ROWS, towerFits());
     return root
       .child(this.gauges(t, num, d, width))
       .child(this.telemetry(t, num, d, width, chart))
