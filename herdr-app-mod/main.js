@@ -265,7 +265,9 @@ export default class Pitwall extends View {
   // them up when the pane is short; the lower one takes the rest. Rows past
   // the panel's height scroll.
   panel(t, num, side, tabs, width) {
-    const shown = tabs.find((tab) => tab.key === this.picked[side]) ?? tabs[0];
+    const shown = tabs.find((tab) => tab.key === this.picked[side])
+      ?? tabs.find((tab) => tab.key === FIRST_TAB[side])
+      ?? tabs[0];
     const many = tabs.length > 1;
     // Narrow, the counts go so both titles keep their room; narrower, the
     // titles shorten.
@@ -455,10 +457,12 @@ export default class Pitwall extends View {
     };
     for (let i = 0; i < cells.length; i += perRow) rows.push(row(cells.slice(i, i + perRow)));
     // The cells above are the car's; this row splits the output with the crew.
+    // Narrow, the labels drop "OUT" so three fit side by side.
+    const out = width >= 240 ? " OUT" : "";
     const split = row([
-      ["CAR OUT", sum.output, TRACE],
-      ["CREW OUT", d.crew_totals.output, PAPAYA],
-      ["TOTAL OUT", d.grand_totals.output, null],
+      [`CAR${out}`, sum.output, TRACE],
+      [`CREW${out}`, d.crew_totals.output, PAPAYA],
+      [`TOTAL${out}`, d.grand_totals.output, null],
     ].map(cell));
     const H = 46;
     // One bar a minute: the car's output with the crew's stacked on top.
