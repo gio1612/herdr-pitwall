@@ -37,7 +37,8 @@ function read({ code, stdout, stderr }) {
   }
   if (data?.session === null) return { kind: "no_session" };
   const whole = data?.session && data.car_state && data.context && data.totals && data.crew_totals && data.grand_totals
-    && [data.output_per_minute, data.tools, data.radio, data.crew, data.crew_output_per_minute, data.skills].every(Array.isArray);
+    && [data.output_per_minute, data.tools, data.radio, data.crew, data.crew_output_per_minute, data.skills].every(Array.isArray)
+    && data.skills.every((s) => Number.isInteger(s.reads));
   return whole ? { kind: "live", data } : { kind: "error", message: "pitwall's JSON lacks fields; rebuild pitwall" };
 }
 
@@ -115,11 +116,24 @@ function skillLabel(name) {
 
 const percent = (share) => `${Math.round(share * 100)}%`;
 
+// How a skill started, as [kind, count]: every kind, or only those that started it.
+function starts(s, everyKind) {
+  return [["typed", s.typed], ["model", s.model_calls], ["read", s.reads]].filter(([, n]) => everyKind || n > 0);
+}
+
+// The STARTED cell as one line of text, to size its column.
+function startedText(s, everyKind) {
+  return starts(s, everyKind).map(([kind, n]) => `${kind} ${n}${kind === "model" && s.errors > 0 ? ` ✗${s.errors}` : ""}`).join(" · ");
+}
+
 // The hover over a skill row: the details the row has no room for.
 function skillTip(s) {
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
   return [
     s.name,
-    `typed ${s.typed} · model ${s.model_calls}${s.errors > 0 ? ` · ${s.errors} failed` : ""}`,
+    starts(s, true).map(([kind, n]) => `${kind} ${n}`).join(" · ") + (s.errors > 0 ? ` · ${s.errors} failed` : ""),
+    s.reads > 0 && [plural(s.read_files, "file", "files") + " read",
+      s.read_by_crew > 0 && `by ${plural(s.read_by_crew, "crew member", "crew members")}`].filter(Boolean).join(" · "),
     `${s.requests} requests · out ${tokens(s.output)}, crew ${tokens(s.crew_output)} · in ${tokens(s.input_side)}`,
     s.first_ts && `first ${s.first_ts.slice(11, 19)} · last ${s.last_ts.slice(11, 19)}`,
   ].filter(Boolean).join("\n");
@@ -449,21 +463,25 @@ export default class Pitwall extends View {
   strategy(t, num, d, width, maxRows) {
     // Columns go as the pane narrows: how each skill started, the share bar,
     // the requests, then the share, so the skill keeps about 100 units.
+    // Below 480, STARTED names only the kinds that started the skill.
     const showStarted = width >= 400;
+    const everyKind = width >= 480;
     const showBar = width >= 290;
     const showReq = width >= 250;
     const showShare = width >= 210;
     const grand = d.grand_totals.output;
     const credited = d.skills.reduce((n, s) => n + s.output, 0);
     const n = d.skills.length;
+    const shown = d.skills.slice(0, maxRows);
+    // About 6.6 units a character at this size, as "typed 1 · model 0" fit 112.
+    const startedW = Math.ceil(6.6 * Math.max(7, ...shown.map((s) => startedText(s, everyKind).length)));
     const cell = (w, el) => el.flex_none().w(w).text_right().whitespace_nowrap();
     const head = h_flex().h(18).px(10).gap(6).items_center().text_size(9.5).text_color(t.dim)
       .child(div().flex_1().min_w(0).truncate().child("SKILL"))
-      .when(showStarted, (el) => el.child(div().flex_none().w(112).child("STARTED")))
+      .when(showStarted, (el) => el.child(div().flex_none().w(startedW).child("STARTED")))
       .when(showReq, (el) => el.child(cell(30, div()).child("REQ")))
       .child(cell(44, div()).child("OUT"))
       .when(showShare, (el) => el.child(cell(showBar ? 84 : 34, div()).child(showBar ? "SHARE" : "%")));
-    const shown = d.skills.slice(0, maxRows);
     const rows = shown.map((s, i) => {
       const running = s.name === d.active_skill;
       const [skill, plugin] = skillLabel(s.name);
@@ -477,12 +495,12 @@ export default class Pitwall extends View {
           .when(running, (el) => el.child(div().flex_none().text_size(9).text_color(YELLOW).child("▶")))
           .child(div().min_w(0).truncate().font_semibold().text_color(running ? YELLOW : t.foreground).child(skill))
           .when(Boolean(plugin), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim).child(plugin))))
-        .when(showStarted, (el) => el.child(h_flex().flex_none().w(112).items_center().whitespace_nowrap().text_size(10.5).text_color(t.dim)
-          .child(div().child("typed "))
-          .child(num(div()).text_color(t.foreground).child(String(s.typed)))
-          .child(div().child(" · model "))
-          .child(num(div()).text_color(t.foreground).child(String(s.model_calls)))
-          .when(s.errors > 0, (el) => el.child(num(div().ml(4)).font_bold().text_color(RED).child(`✗${s.errors}`)))))
+        .when(showStarted, (el) => el.child(h_flex().flex_none().w(startedW).items_center().whitespace_nowrap().text_size(10.5).text_color(t.dim)
+          .children(starts(s, everyKind).flatMap(([kind, count], j) => [
+            div().child(`${j > 0 ? " · " : ""}${kind} `),
+            num(div()).text_color(t.foreground).child(String(count)),
+            ...(kind === "model" && s.errors > 0 ? [num(div().ml(4)).font_bold().text_color(RED).child(`✗${s.errors}`)] : []),
+          ]))))
         .when(showReq, (el) => el.child(num(cell(30, div())).child(String(s.requests))))
         .child(num(cell(44, div())).font_bold().child(tokens(s.output)))
         .when(showShare, (el) => el.child(showBar
