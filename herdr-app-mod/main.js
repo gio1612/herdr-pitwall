@@ -267,10 +267,11 @@ export default class Pitwall extends View {
   panel(t, num, side, tabs, width) {
     const shown = tabs.find((tab) => tab.key === this.picked[side]) ?? tabs[0];
     const many = tabs.length > 1;
-    // Narrow, the counts go so both titles keep their room.
+    // Narrow, the counts go so both titles keep their room; narrower, the
+    // titles shorten.
     const heads = tabs.map((tab) => ({
       key: tab.key,
-      title: tab.title,
+      title: many && width < 200 ? tab.short ?? tab.title : tab.title,
       count: many && width >= 280 ? tab.count : null,
       on: tab === shown,
       pick: many && tab !== shown ? (_e, cx) => this.choose(side, tab.key, cx) : null,
@@ -482,8 +483,8 @@ export default class Pitwall extends View {
         .when(hasCrew, (el) => el.child(div().h(1).my(2).bg(t.border)).child(split)));
   }
 
-  // Each list below is a tab: {key, title, count, note, rowH, cap, empty, body},
-  // and body() builds its column head (or null) and its rows.
+  // Each list below is a tab: {key, title, short, count, note, rowH, cap,
+  // empty, body}, and body() builds its column head (or null) and its rows.
 
   crew(t, num, d, width) {
     const running = d.crew.filter((c) => c.state === "running").length;
@@ -491,6 +492,7 @@ export default class Pitwall extends View {
     return {
       key: "crew",
       title: "PIT CREW",
+      short: "CREW",
       count: n,
       note: `${n} ${n === 1 ? "agent" : "agents"} · ${running} running`,
       rowH: 34,
@@ -608,6 +610,7 @@ export default class Pitwall extends View {
     return {
       key: "tower",
       title: "TIMING TOWER",
+      short: "TOWER",
       count: d.tools.length,
       note: `${calls} calls · ${d.tools.length} tools`,
       rowH: 20,
@@ -650,6 +653,7 @@ export default class Pitwall extends View {
     return {
       key: "radio",
       title: "TEAM RADIO",
+      short: "RADIO",
       count: null,
       note: "tool calls · newest first",
       rowH: 20,
