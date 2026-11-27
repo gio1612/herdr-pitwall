@@ -6,9 +6,14 @@ use crate::transcript::{Record, Ts, Usage};
 
 pub const RADIO_LEN: usize = 50;
 
+/// An idle session this long after its last activity is parked.
+pub const PARKED_AFTER_MINUTES: i64 = 15;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CarState<'a> {
     Idle,
+    /// Idle for at least `PARKED_AFTER_MINUTES`.
+    Parked { minutes: i64 },
     Thinking,
     ToolRunning(&'a str),
 }
@@ -47,6 +52,11 @@ pub struct ToolStats {
 impl ToolStats {
     pub fn avg_ms(&self) -> Option<i64> {
         (self.completed > 0).then(|| self.total_ms / i64::from(self.completed))
+    }
+
+    /// The latest call was the tool's fastest.
+    pub fn last_is_best(&self) -> bool {
+        matches!((self.last_ms, self.best_ms), (Some(last), Some(best)) if last <= best)
     }
 }
 
@@ -209,14 +219,27 @@ impl Telemetry {
         self.radio.iter()
     }
 
-    pub fn car_state(&self) -> CarState<'_> {
+    pub fn car_state(&self, now: Ts) -> CarState<'_> {
         if !self.in_turn {
-            return CarState::Idle;
+            return match self.last_ts.map(|last| (now - last).num_minutes()) {
+                Some(minutes) if minutes >= PARKED_AFTER_MINUTES => CarState::Parked { minutes },
+                _ => CarState::Idle,
+            };
         }
         match self.pending.values().max_by_key(|p| p.ts) {
             Some(call) => CarState::ToolRunning(&call.name),
             None => CarState::Thinking,
         }
+    }
+
+    /// Session time from the first record: to the last one when idle, and
+    /// on to `now` while a turn runs.
+    pub fn clock_seconds(&self, now: Ts) -> i64 {
+        let (Some(first), Some(last)) = (self.first_ts, self.last_ts) else {
+            return 0;
+        };
+        let end = if self.in_turn { now.max(last) } else { last };
+        (end - first).num_seconds()
     }
 
     pub fn laps(&self) -> u32 {
@@ -328,8 +351,9 @@ mod tests {
 
     #[test]
     fn car_state_follows_the_turn() {
+        let now: Ts = "2026-01-01T10:00:04Z".parse().unwrap();
         let mut t = Telemetry::default();
-        assert_eq!(t.car_state(), CarState::Idle);
+        assert_eq!(t.car_state(now), CarState::Idle);
         let lines = [
             r#"{"type":"user","timestamp":"2026-01-01T10:00:00Z","origin":{"kind":"human"},"message":{"content":"go"}}"#,
             r#"{"type":"assistant","timestamp":"2026-01-01T10:00:01Z","requestId":"r1","message":{"model":"m","stop_reason":"tool_use","usage":{"output_tokens":1},"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}}]}}"#,
@@ -346,8 +370,36 @@ mod tests {
             for record in parse_line(line) {
                 t.apply(record);
             }
-            assert_eq!(t.car_state(), state, "after {line}");
+            assert_eq!(t.car_state(now), state, "after {line}");
         }
+    }
+
+    #[test]
+    fn an_idle_session_parks_after_fifteen_minutes() {
+        // The turn ends at 10:00:03.
+        let t = fold(concat!(
+            r#"{"type":"user","timestamp":"2026-01-01T10:00:00Z","origin":{"kind":"human"},"message":{"content":"go"}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-01-01T10:00:03Z","requestId":"r1","message":{"stop_reason":"end_turn","usage":{},"content":[]}}"#,
+        ));
+        let at = |time: &str| -> Ts { format!("2026-01-01T{time}Z").parse().unwrap() };
+        assert_eq!(t.car_state(at("10:15:02")), CarState::Idle);
+        assert_eq!(t.car_state(at("10:15:03")), CarState::Parked { minutes: 15 });
+        assert_eq!(t.car_state(at("12:00:03")), CarState::Parked { minutes: 120 });
+    }
+
+    #[test]
+    fn race_clock_runs_only_during_a_turn() {
+        let mut t = fold(SESSION);
+        let now: Ts = "2026-01-01T10:04:00Z".parse().unwrap();
+        // The fixture ends on a prompt at 10:03:00, so the turn is running.
+        assert_eq!(t.clock_seconds(now), 240);
+        let end = r#"{"type":"assistant","timestamp":"2026-01-01T10:03:10Z","requestId":"r9","message":{"stop_reason":"end_turn","usage":{},"content":[]}}"#;
+        for record in parse_line(end) {
+            t.apply(record);
+        }
+        assert_eq!(t.clock_seconds(now), 190);
+        assert_eq!(Telemetry::default().clock_seconds(now), 0);
     }
 
     #[test]
@@ -359,7 +411,7 @@ mod tests {
         ));
         assert_eq!(t.radio().next().map(|e| e.status), Some(CallStatus::Dnf));
         assert_eq!(t.in_flight("Bash"), 0);
-        assert_eq!(t.car_state(), CarState::Thinking);
+        assert_eq!(t.car_state("2026-01-01T10:05:01Z".parse().unwrap()), CarState::Thinking);
     }
 
     #[test]

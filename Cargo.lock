@@ -960,6 +960,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "ratatui",
+ "serde",
  "serde_json",
 ]
 

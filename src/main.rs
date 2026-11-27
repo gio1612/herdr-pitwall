@@ -1,3 +1,4 @@
+mod snapshot;
 mod telemetry;
 mod transcript;
 mod ui;
@@ -12,9 +13,11 @@ use telemetry::{CarState, Telemetry};
 use transcript::Tail;
 
 const USAGE: &str = "\
-usage: pitwall [pane] [--cwd DIR]    live pitwall screen (q or Esc quits)
-       pitwall snapshot [--cwd DIR]  plain-text dump of the same telemetry
-       pitwall open                  herdr action: open the pane beside the focused pane
+usage: pitwall [pane] [--cwd DIR]             live pitwall screen (q or Esc quits)
+       pitwall snapshot [--cwd DIR] [--json]  the same telemetry as plain text, or as
+                                              one JSON object (session null when the
+                                              folder has none)
+       pitwall open                           herdr action: open the pane beside the focused pane
 
 Shows telemetry for the newest Claude Code session started in DIR.
 DIR defaults to $PITWALL_CWD, then the focused herdr pane's cwd, then the
@@ -33,11 +36,13 @@ enum Command {
 struct Args {
     command: Command,
     cwd: Option<PathBuf>,
+    json: bool,
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut command = None;
     let mut cwd = None;
+    let mut json = false;
     while let Some(arg) = args.next() {
         let next = match arg.as_str() {
             "pane" => Command::Pane,
@@ -48,15 +53,23 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 cwd = Some(PathBuf::from(args.next().ok_or("--cwd needs a directory")?));
                 continue;
             }
+            "--json" => {
+                json = true;
+                continue;
+            }
             other => return Err(format!("unexpected argument: {other}")),
         };
         if command.replace(next).is_some() {
             return Err("give one command".to_owned());
         }
     }
+    if json && !matches!(command, Some(Command::Snapshot)) {
+        return Err("--json goes with snapshot".to_owned());
+    }
     Ok(Args {
         command: command.unwrap_or(Command::Pane),
         cwd,
+        json,
     })
 }
 
@@ -115,8 +128,21 @@ fn run() -> Result<(), String> {
         }
         Command::Open => open_pane(),
         Command::Snapshot => {
-            let (cwd, tail, limit) = watch()?;
-            snapshot(&cwd, tail, limit)
+            let (cwd, mut tail, limit) = watch()?;
+            let poll = tail
+                .poll()
+                .map_err(|e| format!("{}: {e}", tail.dir().display()))?;
+            let mut t = Telemetry::default();
+            for record in poll.records {
+                t.apply(record);
+            }
+            if args.json {
+                let out = snapshot::project(&t, tail.session(), limit, chrono::Utc::now());
+                println!("{}", serde_json::to_string(&out).map_err(|e| e.to_string())?);
+                Ok(())
+            } else {
+                snapshot(&cwd, &tail, &t, limit)
+            }
         }
         Command::Pane => {
             let (cwd, tail, limit) = watch()?;
@@ -209,10 +235,7 @@ fn quit_requested() -> io::Result<bool> {
     })
 }
 
-fn snapshot(cwd: &Path, mut tail: Tail, limit: u64) -> Result<(), String> {
-    let poll = tail
-        .poll()
-        .map_err(|e| format!("{}: {e}", tail.dir().display()))?;
+fn snapshot(cwd: &Path, tail: &Tail, t: &Telemetry, limit: u64) -> Result<(), String> {
     let Some(session) = tail.session() else {
         return Err(format!(
             "no Claude Code session for {} in {}",
@@ -220,14 +243,11 @@ fn snapshot(cwd: &Path, mut tail: Tail, limit: u64) -> Result<(), String> {
             tail.dir().display()
         ));
     };
-    let mut t = Telemetry::default();
-    for record in poll.records {
-        t.apply(record);
-    }
 
     let totals = t.totals();
-    let state = match t.car_state() {
+    let state = match t.car_state(chrono::Utc::now()) {
         CarState::Idle => "idle".to_owned(),
+        CarState::Parked { minutes } => format!("parked {minutes}m"),
         CarState::Thinking => "thinking".to_owned(),
         CarState::ToolRunning(tool) => format!("tool {tool}"),
     };

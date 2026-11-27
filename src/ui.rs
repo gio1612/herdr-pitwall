@@ -104,18 +104,17 @@ fn render_header(frame: &mut Frame, area: Rect, view: &View) {
     let t = view.telemetry;
     let [top, bottom] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
 
-    let state = t.car_state();
+    let state = t.car_state(view.now);
     let blink = view.now.timestamp() % 2 == 0;
     let (light, label) = match state {
         _ if view.session.is_none() => (DIM, "NO SIGNAL".to_owned()),
-        CarState::Idle => match t.last_ts().map(|last| (view.now - last).num_minutes()) {
-            Some(m) if m >= 15 => (DIM, format!("PARKED · {} ago", since(m))),
-            _ => (DIM, "IDLE".to_owned()),
-        },
+        CarState::Idle => (DIM, "IDLE".to_owned()),
+        CarState::Parked { minutes } => (DIM, format!("PARKED · {} ago", since(minutes))),
         CarState::Thinking => (GREEN, "THINKING".to_owned()),
         CarState::ToolRunning(tool) => (YELLOW, format!("TOOL {}", tool_label(tool))),
     };
-    let dot = if state != CarState::Idle && blink { "○" } else { "●" };
+    let running = matches!(state, CarState::Thinking | CarState::ToolRunning(_));
+    let dot = if running && blink { "○" } else { "●" };
     let left = Line::from(vec![
         Span::styled(" PITWALL ", Style::new().fg(Color::White).bg(F1_RED).bold()),
         Span::raw(" "),
@@ -123,13 +122,7 @@ fn render_header(frame: &mut Frame, area: Rect, view: &View) {
         Span::styled(format!(" {label}"), Style::new().fg(light).bold()),
     ]);
 
-    let clock = match (t.first_ts(), t.last_ts()) {
-        (Some(first), Some(last)) => {
-            let end = if state == CarState::Idle { last } else { view.now.max(last) };
-            race_clock((end - first).num_seconds())
-        }
-        _ => race_clock(0),
-    };
+    let clock = race_clock(t.clock_seconds(view.now));
     let right = Line::from(vec![
         Span::styled("LAP ", Style::new().fg(DIM)),
         Span::styled(t.laps().to_string(), Style::new().fg(TEXT).bold()),
@@ -324,9 +317,9 @@ fn render_telemetry(frame: &mut Frame, area: Rect, view: &View, spark_height: u1
 /// Sector colours for a tool's latest time: purple for its best, green for
 /// no slower than its average, yellow for slower.
 fn sector_color(stats: &ToolStats) -> Color {
-    match (stats.last_ms, stats.best_ms, stats.avg_ms()) {
-        (Some(last), Some(best), _) if last <= best => PURPLE,
-        (Some(last), _, Some(avg)) if last <= avg => GREEN,
+    match (stats.last_ms, stats.avg_ms()) {
+        _ if stats.last_is_best() => PURPLE,
+        (Some(last), Some(avg)) if last <= avg => GREEN,
         _ => YELLOW,
     }
 }
