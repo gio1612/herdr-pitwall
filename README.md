@@ -8,7 +8,7 @@ Pitwall is a [herdr](https://herdr.dev) plugin that shows live telemetry for the
 | --- | --- |
 | Header | Car state (`IDLE`, `THINKING`, or `TOOL <name>`), session title, model, laps (human prompts), and the session clock. |
 | `FUEL` | Context fill of the latest request against the context limit. |
-| `TYRES` | Cache hit rate: cache reads over all input-side tokens. The colour follows tyre compounds: soft (red) at 80% or more, medium (yellow) at 50% or more, hard (white) below. |
+| `TYRES` | Cache hit rate: cache reads over all input-side tokens. The bar is green at 80% or more, yellow at 50% or more, red below. The compound chip follows tyre compounds: soft (S) at 80% or more, medium (M) at 50% or more, hard (H) below. |
 | `TELEMETRY` | Output tokens per minute, and session totals for input, output, cache read, cache write, and thinking tokens. |
 | `TIMING TOWER` | Tools ranked by calls, with errors and the last, average, and maximum duration. The last time is purple for the tool's best, green when it is no slower than average, and yellow when it is slower. `▶` marks a running tool. |
 | `TEAM RADIO` | The last 50 tool calls, newest first, with their target, status (`RUN`, `OK`, `ERR`, or `DNF`), and duration. |
