@@ -9,7 +9,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Sparkline, Table};
 
-use crate::telemetry::{CallStatus, CarState, Team, Telemetry, ToolStats};
+use crate::telemetry::{CallStatus, CarState, CrewMember, CrewState, Team, Telemetry, ToolStats};
 use crate::transcript::Ts;
 
 pub struct View<'a> {
@@ -33,8 +33,11 @@ const GREEN: Color = Color::Rgb(0, 214, 100);
 const YELLOW: Color = Color::Rgb(255, 214, 0);
 const TRACE: Color = Color::Rgb(0, 200, 220);
 const HARD_WHITE: Color = Color::Rgb(240, 240, 240);
+/// The crew's share of the telemetry.
+const PAPAYA: Color = Color::Rgb(255, 135, 0);
 
 const TOWER_MAX_ROWS: usize = 8;
+const CREW_MAX_ROWS: usize = 6;
 
 pub fn render(frame: &mut Frame, view: &View) {
     let area = frame.area();
@@ -55,11 +58,16 @@ pub fn render(frame: &mut Frame, view: &View) {
         _ => 0,
     };
     let show_tower = area.height >= 18;
+    let crew_rows = view.team.crew().len().min(CREW_MAX_ROWS) as u16;
+    let show_crew = crew_rows > 0 && show_tower;
     let mut constraints = vec![
         Constraint::Length(2),
         Constraint::Length(2),
-        Constraint::Length(3 + spark_height),
+        Constraint::Length(3 + spark_height + split_height(view.team)),
     ];
+    if show_crew {
+        constraints.push(Constraint::Length(2 + crew_rows));
+    }
     if show_tower {
         constraints.push(Constraint::Length(2 + tower_rows));
     }
@@ -69,10 +77,20 @@ pub fn render(frame: &mut Frame, view: &View) {
     render_header(frame, areas[0], view);
     render_gauges(frame, areas[1], view);
     render_telemetry(frame, areas[2], view, spark_height);
+    let mut next = 3;
+    if show_crew {
+        render_crew(frame, areas[next], view);
+        next += 1;
+    }
     if show_tower {
-        render_tower(frame, areas[3], t);
+        render_tower(frame, areas[next], t);
     }
     render_radio(frame, areas[areas.len() - 1], view);
+}
+
+/// The CAR / CREW / TOTAL output line shows only when there is a crew.
+fn split_height(team: &Team) -> u16 {
+    u16::from(!team.crew().is_empty())
 }
 
 /// Which side of a split row stays whole when the row is short of space.
@@ -270,22 +288,28 @@ fn render_gauges(frame: &mut Frame, area: Rect, view: &View) {
 }
 
 fn render_telemetry(frame: &mut Frame, area: Rect, view: &View, spark_height: u16) {
-    let t = &view.team.car;
-    let [head, spark, totals] = Layout::vertical([
+    let team = view.team;
+    let t = &team.car;
+    let [head, spark, totals, split] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(spark_height),
         Constraint::Length(2),
+        Constraint::Length(split_height(team)),
     ])
     .areas(area);
 
     let minutes = usize::from(spark.width.max(1));
-    let series = t.output_per_minute(view.now, minutes);
+    let mut series = t.output_per_minute(view.now, minutes);
+    for (sum, crew) in series.iter_mut().zip(team.crew_output_per_minute(view.now, minutes)) {
+        *sum += crew;
+    }
     let peak = series.iter().copied().max().unwrap_or(0);
+    let what = if team.crew().is_empty() { "out tok/min" } else { "car+crew out/min" };
     section(
         frame,
         head,
         "TELEMETRY",
-        format!("out tok/min · {minutes}m · peak {}", tokens(peak)),
+        format!("{what} · {minutes}m · peak {}", tokens(peak)),
     );
     if spark_height > 0 {
         frame.render_widget(
@@ -312,6 +336,113 @@ fn render_telemetry(frame: &mut Frame, area: Rect, view: &View, spark_height: u1
         ];
         frame.render_widget(Paragraph::new(lines), *cell);
     }
+
+    if split.height > 0 {
+        let crew = team.crew_totals().output;
+        let line = Line::from(vec![
+            Span::styled(" OUT  CAR ", Style::new().fg(DIM)),
+            Span::styled(tokens(sum.output), Style::new().fg(TRACE).bold()),
+            Span::styled("  CREW ", Style::new().fg(DIM)),
+            Span::styled(tokens(crew), Style::new().fg(PAPAYA).bold()),
+            Span::styled("  TOTAL ", Style::new().fg(DIM)),
+            Span::styled(tokens(sum.output + crew), Style::new().fg(TEXT).bold()),
+        ]);
+        frame.render_widget(Paragraph::new(line), split);
+    }
+}
+
+/// What a crew member is called: what it was asked to do, else its type.
+fn crew_label(m: &CrewMember) -> &str {
+    m.meta
+        .description
+        .as_deref()
+        .or(m.meta.agent_type.as_deref())
+        .unwrap_or(&m.id)
+}
+
+fn render_crew(frame: &mut Frame, area: Rect, view: &View) {
+    let [head, table] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    let crew = view.team.crew();
+    let running = crew
+        .iter()
+        .filter(|m| m.state(view.now) == CrewState::Running)
+        .count();
+    let earlier = crew.len().saturating_sub(CREW_MAX_ROWS);
+    let mut note = format!("{} agents · {running} running", crew.len());
+    if earlier > 0 {
+        note.push_str(&format!(" · {earlier} earlier not shown"));
+    }
+    section(frame, head, "PIT CREW", note);
+
+    // Columns go as the pane narrows: the model, then the cache reads.
+    let wide = area.width >= 64;
+    let medium = area.width >= 50;
+    let mut header = vec!["", "AGENT"];
+    let mut widths = vec![Constraint::Length(2), Constraint::Min(8)];
+    if wide {
+        header.push("MODEL");
+        widths.push(Constraint::Length(12));
+    }
+    header.push("OUT");
+    widths.push(Constraint::Length(6));
+    if medium {
+        header.push("C.READ");
+        widths.push(Constraint::Length(6));
+    }
+    header.extend(["CALLS", "ERR", "TIME"]);
+    widths.extend([Constraint::Length(5), Constraint::Length(3), Constraint::Length(8)]);
+
+    let blink = view.now.timestamp() % 2 == 0;
+    // The members that started last.
+    let rows = crew.iter().skip(earlier).map(|m| {
+        let usage = m.telemetry.totals();
+        let (calls, errors) = m.telemetry.tool_call_totals();
+        let state = m.state(view.now);
+        let (light, color) = match state {
+            CrewState::Running => (if blink { "○" } else { "●" }, GREEN),
+            CrewState::Done => ("●", DIM),
+            CrewState::Parked => ("○", DIM),
+        };
+        let running = state == CrewState::Running;
+        let right = |text: String, style: Style| Cell::from(Line::from(Span::styled(text, style)).alignment(Alignment::Right));
+
+        let mut cells = vec![
+            Cell::from(Span::styled(format!(" {light}"), Style::new().fg(color))),
+            Cell::from(Span::styled(
+                crew_label(m).to_owned(),
+                if running { Style::new().fg(TEXT).bold() } else { Style::new().fg(TEXT) },
+            )),
+        ];
+        if wide {
+            // Every model id starts with "claude-", which the column cannot spare.
+            let model = m.model().map(|id| id.strip_prefix("claude-").unwrap_or(id));
+            let model = match (model, m.meta.effort.as_deref()) {
+                (Some(model), Some(effort)) => format!("{model}·{effort}"),
+                (model, _) => model.unwrap_or("-").to_owned(),
+            };
+            cells.push(Cell::from(Span::styled(model, Style::new().fg(TRACE))));
+        }
+        cells.push(right(tokens(usage.output), Style::new().fg(TEXT).bold()));
+        if medium {
+            cells.push(right(tokens(usage.cache_read), Style::new().fg(DIM)));
+        }
+        cells.extend([
+            right(calls.to_string(), Style::new().fg(TEXT)),
+            right(errors.to_string(), Style::new().fg(if errors > 0 { F1_RED } else { DIM })),
+            right(
+                race_clock(m.clock_seconds(view.now)),
+                Style::new().fg(if running { YELLOW } else { DIM }),
+            ),
+        ]);
+        Row::new(cells)
+    });
+
+    let header = Row::new(header.into_iter().map(|h| {
+        Cell::from(Line::from(Span::styled(h, Style::new().fg(DIM))).alignment(
+            if matches!(h, "" | "AGENT" | "MODEL") { Alignment::Left } else { Alignment::Right },
+        ))
+    }));
+    frame.render_widget(Table::new(rows, widths).header(header).column_spacing(1), table);
 }
 
 /// Sector colours for a tool's latest time: purple for its best, green for
@@ -488,7 +619,7 @@ fn race_clock(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transcript::{Source, parse_line};
+    use crate::transcript::{Source, Tail, parse_line};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -535,13 +666,45 @@ mod tests {
         }
     }
 
+    /// The fixture session s1 with three subagents.
+    fn crew_session() -> Team {
+        let mut team = Team::default();
+        let mut tail = Tail::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/crew"));
+        team.apply(tail.poll().unwrap());
+        team
+    }
+
+    #[test]
+    fn shows_the_pit_crew_only_when_there_is_one() {
+        let team = crew_session();
+        let screen = draw(&view(&team, Some(Path::new("/s1.jsonl"))), 70, 40);
+        if std::env::var_os("PITWALL_PRINT").is_some() {
+            println!("{screen}");
+        }
+        for text in [
+            "PIT CREW",
+            "3 agents · 1 running",
+            "Find the config",
+            "Review the diff",
+            "opus·xhigh",
+            "CAR 100  CREW 445  TOTAL 545",
+        ] {
+            assert!(screen.contains(text), "missing {text:?} in\n{screen}");
+        }
+
+        let solo = draw(&view(&session(), Some(Path::new("/s.jsonl"))), 70, 40);
+        assert!(!solo.contains("PIT CREW"), "{solo}");
+        assert!(!solo.contains("TOTAL"), "{solo}");
+    }
+
     #[test]
     fn narrow_and_short_panes_still_draw() {
-        let t = session();
-        for (w, h) in [(40, 20), (30, 10), (12, 4), (1, 1)] {
-            let screen = draw(&view(&t, Some(Path::new("/s.jsonl"))), w, h);
-            if std::env::var_os("PITWALL_PRINT").is_some() {
-                println!("{w}x{h}\n{screen}\n");
+        for t in [session(), crew_session()] {
+            for (w, h) in [(40, 20), (30, 10), (12, 4), (1, 1)] {
+                let screen = draw(&view(&t, Some(Path::new("/s.jsonl"))), w, h);
+                if std::env::var_os("PITWALL_PRINT").is_some() {
+                    println!("{w}x{h}\n{screen}\n");
+                }
             }
         }
     }

@@ -203,7 +203,7 @@ pub fn project<'a>(team: &'a Team, session: Option<&Path>, context_limit: u64, n
 
 fn crew(m: &CrewMember, now: Ts) -> Crew<'_> {
     let t = &m.telemetry;
-    let tools = t.tools_ranked();
+    let (tool_calls, errors) = t.tool_call_totals();
     Crew {
         id: &m.id,
         description: m.meta.description.as_deref(),
@@ -216,12 +216,13 @@ fn crew(m: &CrewMember, now: Ts) -> Crew<'_> {
         requests: t.request_count(),
         totals: t.totals().into(),
         context_used: t.context_used(),
-        tool_calls: tools.iter().map(|(_, s)| s.calls).sum(),
-        errors: tools.iter().map(|(_, s)| s.errors).sum(),
-        top_tools: tools
-            .iter()
+        tool_calls,
+        errors,
+        top_tools: t
+            .tools_ranked()
+            .into_iter()
             .take(CREW_TOP_TOOLS)
-            .map(|&(name, stats)| TopTool {
+            .map(|(name, stats)| TopTool {
                 name,
                 calls: stats.calls,
             })

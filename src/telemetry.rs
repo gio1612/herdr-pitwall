@@ -210,6 +210,13 @@ impl Telemetry {
         tools
     }
 
+    /// Calls and errors over every tool.
+    pub fn tool_call_totals(&self) -> (u32, u32) {
+        self.tools
+            .values()
+            .fold((0, 0), |(calls, errors), s| (calls + s.calls, errors + s.errors))
+    }
+
     pub fn in_flight(&self, tool: &str) -> usize {
         self.pending.values().filter(|p| p.name == tool).count()
     }
