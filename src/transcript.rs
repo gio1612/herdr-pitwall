@@ -306,17 +306,25 @@ fn parse_assistant(v: &Value) -> Vec<Record> {
                 ts,
             });
             let input = &block["input"];
-            let start = match name {
+            let read = |file: &str| Some((skill_of_path(file)?, SkillStart::Read { file: file.to_owned() }));
+            let starts: Vec<(String, SkillStart)> = match name {
                 "Skill" => input["skill"]
                     .as_str()
-                    .map(|skill| (skill.to_owned(), SkillStart::Model { tool_use_id: id.to_owned() })),
+                    .map(|skill| (skill.to_owned(), SkillStart::Model { tool_use_id: id.to_owned() }))
+                    .into_iter()
+                    .collect(),
                 "Read" | "NotebookRead" => input["file_path"]
                     .as_str()
                     .or(input["notebook_path"].as_str())
-                    .and_then(|file| Some((skill_of_path(file)?, SkillStart::Read { file: file.to_owned() }))),
-                _ => None,
+                    .and_then(read)
+                    .into_iter()
+                    .collect(),
+                "Bash" => skill_files_in_command(input["command"].as_str().unwrap_or(""))
+                    .filter_map(read)
+                    .collect(),
+                _ => Vec::new(),
             };
-            if let Some((name, how)) = start {
+            for (name, how) in starts {
                 records.push(Record::SkillUse { name, how, ts });
             }
         }
@@ -351,6 +359,16 @@ pub fn skill_of_path(path: &str) -> Option<String> {
                 [.., plugin] => format!("{plugin}:{skill}"),
             })
         })
+}
+
+/// Markdown files a shell command names by a literal absolute path, such as
+/// `cat /…/skills/unslop/SKILL.md | head -80`. A path built from a variable
+/// (`$K/$s/SKILL.md`) can't be resolved and is skipped, as is a bare folder.
+fn skill_files_in_command(command: &str) -> impl Iterator<Item = &str> {
+    command
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>'))
+        .map(|token| token.trim_matches(|c| c == '"' || c == '\''))
+        .filter(|token| token.starts_with('/') && token.ends_with(".md") && !token.contains('$'))
 }
 
 const SUMMARY_MAX: usize = 120;
@@ -572,7 +590,7 @@ pub fn cache_dir() -> Option<PathBuf> {
 /// The shape of the cached records. Raise it whenever `Record` changes, so
 /// a file an older pitwall wrote is parsed again rather than misread. Files
 /// from before the version existed lack the field and fail to parse.
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 
 #[derive(Serialize, Deserialize)]
 struct Cached {
@@ -1076,6 +1094,19 @@ mod tests {
         // Other files, and other tools on a skill file, start nothing.
         assert_eq!(read("Read", r#"{"file_path":"/repo/README.md"}"#), []);
         assert_eq!(read("Edit", &format!(r#"{{"file_path":"{file}"}}"#)), []);
-        assert_eq!(read("Bash", &format!(r#"{{"command":"cat {file}"}}"#)), []);
+
+        // A shell command counts each skill file it names by a literal path.
+        let unslop = "/h/.claude/plugins/cache/cursor-plugins/pstack/0.15.48/skills/unslop/SKILL.md";
+        assert_eq!(
+            read("Bash", &format!(r#"{{"command":"cat {file} | head -80; sed -n 1,80p '{unslop}'"}}"#)),
+            [
+                ("pstack:poteto-mode".to_owned(), SkillStart::Read { file: file.to_owned() }),
+                ("pstack:unslop".to_owned(), SkillStart::Read { file: unslop.to_owned() }),
+            ]
+        );
+        // Paths built from variables, skill folders, and other files start nothing.
+        assert_eq!(read("Bash", r#"{"command":"for s in a b; do cat $K/$s/SKILL.md; done"}"#), []);
+        assert_eq!(read("Bash", r#"{"command":"ls /h/.claude/skills/charts/"}"#), []);
+        assert_eq!(read("Bash", r#"{"command":"cat /repo/README.md"}"#), []);
     }
 }
