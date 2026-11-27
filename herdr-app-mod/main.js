@@ -20,6 +20,7 @@ const PAPAYA = "#ff8700";
 
 const TOWER_ROWS = 10;
 const CREW_ROWS = 6;
+const STRATEGY_ROWS = 5;
 
 // The feed is one of:
 //   { kind: "wait" }             before pitwall first answers
@@ -36,7 +37,7 @@ function read({ code, stdout, stderr }) {
   }
   if (data?.session === null) return { kind: "no_session" };
   const whole = data?.session && data.car_state && data.context && data.totals && data.crew_totals && data.grand_totals
-    && [data.output_per_minute, data.tools, data.radio, data.crew, data.crew_output_per_minute].every(Array.isArray);
+    && [data.output_per_minute, data.tools, data.radio, data.crew, data.crew_output_per_minute, data.skills].every(Array.isArray);
   return whole ? { kind: "live", data } : { kind: "error", message: "pitwall's JSON lacks fields; rebuild pitwall" };
 }
 
@@ -104,6 +105,24 @@ const crewLabel = (c) => c.description || c.agent_type || c.id;
 function crewModel(c) {
   const model = c.model?.replace(/^claude-/, "");
   return [model, c.effort].filter(Boolean).join("·") || "-";
+}
+
+// A skill's name and its plugin: ["poteto-mode", "pstack"] for "pstack:poteto-mode".
+function skillLabel(name) {
+  const i = name.indexOf(":");
+  return i < 0 ? [name, null] : [name.slice(i + 1), name.slice(0, i)];
+}
+
+const percent = (share) => `${Math.round(share * 100)}%`;
+
+// The hover over a skill row: the details the row has no room for.
+function skillTip(s) {
+  return [
+    s.name,
+    `typed ${s.typed} · model ${s.model_calls}${s.errors > 0 ? ` · ${s.errors} failed` : ""}`,
+    `${s.requests} requests · out ${tokens(s.output)}, crew ${tokens(s.crew_output)} · in ${tokens(s.input_side)}`,
+    s.first_ts && `first ${s.first_ts.slice(11, 19)} · last ${s.last_ts.slice(11, 19)}`,
+  ].filter(Boolean).join("\n");
 }
 
 // The hover over a crew row: the details the row has no room for.
@@ -186,15 +205,19 @@ export default class Pitwall extends View {
     // Height budget: header 75, gauges 53, telemetry 132 with its chart or 64
     // without, tower chrome 46, and four radio rows under their header 102.
     // A crew adds 36 to telemetry for its output split, and its own section:
-    // chrome 46 and 34 a row.
+    // chrome 46 and 34 a row. Skills add chrome 46, 20 a row, and 18 for a
+    // line that counts the rest.
     const chart = height >= 520;
     const crewRows = Math.min(CREW_ROWS, d.crew.length);
     const crew = crewRows > 0 ? 36 + 46 + crewRows * 34 : 0;
-    const towerRows = Math.min(TOWER_ROWS, Math.floor((height - 75 - 53 - (chart ? 132 : 64) - crew - 46 - 102) / 20));
+    const strategyRows = Math.min(STRATEGY_ROWS, d.skills.length);
+    const strategy = strategyRows > 0 ? 46 + strategyRows * 20 + (d.skills.length > strategyRows ? 18 : 0) : 0;
+    const towerRows = Math.min(TOWER_ROWS, Math.floor((height - 75 - 53 - (chart ? 132 : 64) - crew - strategy - 46 - 102) / 20));
     return root
       .child(this.gauges(t, num, d, width))
       .child(this.telemetry(t, num, d, width, chart))
       .when(crewRows > 0, (el) => el.child(this.crew(t, num, d, width, crewRows)))
+      .when(strategyRows > 0, (el) => el.child(this.strategy(t, num, d, width, strategyRows)))
       .when(towerRows >= 3, (el) => el.child(this.tower(t, num, d, width, towerRows)))
       .child(this.radio(t, num, d, width));
   }
@@ -238,7 +261,14 @@ export default class Pitwall extends View {
           .child(div().flex_1().min_w(0).truncate().text_size(13).font_semibold().child(d.session.title ?? "untitled session"))
           .when(!narrow, (el) => el.child(num(div().flex_none().text_size(11).text_color(TRACE)).child(d.session.model ?? "-"))),
       ))
-      .child(num(div().text_size(10.5).text_color(t.dim).overflow_hidden().whitespace_nowrap().text_ellipsis_start()).child(folder));
+      .child(h_flex()
+        .gap(8)
+        .items_center()
+        .child(num(div().flex_1().min_w(0).text_size(10.5).text_color(t.dim).overflow_hidden().whitespace_nowrap().text_ellipsis_start()).child(folder))
+        // The skill the running car's latest request is credited to.
+        .when(Boolean(d?.active_skill) && !narrow, (el) => el.child(h_flex().flex_none().max_w(width * 0.5).gap(4).items_center()
+          .child(div().flex_none().text_size(8.5).text_color(YELLOW).child("▶"))
+          .child(div().min_w(0).truncate().text_size(10.5).font_semibold().child(skillLabel(d.active_skill)[0])))));
   }
 
   noSignal(t, num) {
@@ -271,10 +301,11 @@ export default class Pitwall extends View {
       .child(div().flex_1().min_w(0).truncate().text_right().text_size(10.5).text_color(t.dim).child(note));
   }
 
-  bar(t, ratio, color) {
-    const pct = Math.round(Math.min(1, Math.max(0, ratio)) * 1000) / 10;
-    return div().flex_1().min_w(0).h(9).rounded(2).bg(t.foreground + "17")
-      .child(div().h_full().w(`${pct}%`).rounded(2).bg(color));
+  // A track with parts stacked from the left: [[ratio, color], ...].
+  bar(t, parts, height = 9) {
+    const pct = (ratio) => Math.round(Math.min(1, Math.max(0, ratio)) * 1000) / 10;
+    return h_flex().flex_1().min_w(0).h(height).rounded(2).overflow_hidden().bg(t.foreground + "17")
+      .children(parts.map(([ratio, color]) => div().flex_none().h_full().w(`${pct(ratio)}%`).bg(color)));
   }
 
   gauge(t, label, bar, readout, wide) {
@@ -299,11 +330,11 @@ export default class Pitwall extends View {
       .px(10)
       .py(7)
       .gap(3)
-      .child(this.gauge(t, "FUEL", this.bar(t, fill, fuel), [
+      .child(this.gauge(t, "FUEL", this.bar(t, [[fill, fuel]]), [
         num(div().text_size(12).font_bold().text_color(fuel)).child(`${Math.round(fill * 100)}%`),
         wide ? num(div().text_size(10.5).text_color(t.dim)).child(`${tokens(d.context.used)}/${tokens(d.context.limit)}`) : null,
       ].filter(Boolean), wide))
-      .child(this.gauge(t, "TYRES", this.bar(t, hit ?? 0, health), [
+      .child(this.gauge(t, "TYRES", this.bar(t, [[hit ?? 0, health]]), [
         num(div().text_size(12).font_bold().text_color(health)).child(hit == null ? "--%" : `${Math.round(hit * 100)}%`),
         wide ? div().text_size(10.5).text_color(t.dim).child("cache") : null,
         div().flex_none().size(16).rounded(8).flex().items_center().justify_center().bg(chip)
@@ -412,6 +443,61 @@ export default class Pitwall extends View {
       .child(head)
       .when(hidden > 0, (el) => el.child(div().px(10).h(18).text_size(10.5).text_color(t.dim).child(`+${hidden} earlier`)))
       .children(rows)
+      .child(div().h(6));
+  }
+
+  strategy(t, num, d, width, maxRows) {
+    // Columns go as the pane narrows: how each skill started, the share bar,
+    // the requests, then the share, so the skill keeps about 100 units.
+    const showStarted = width >= 400;
+    const showBar = width >= 290;
+    const showReq = width >= 250;
+    const showShare = width >= 210;
+    const grand = d.grand_totals.output;
+    const credited = d.skills.reduce((n, s) => n + s.output, 0);
+    const n = d.skills.length;
+    const cell = (w, el) => el.flex_none().w(w).text_right().whitespace_nowrap();
+    const head = h_flex().h(18).px(10).gap(6).items_center().text_size(9.5).text_color(t.dim)
+      .child(div().flex_1().min_w(0).truncate().child("SKILL"))
+      .when(showStarted, (el) => el.child(div().flex_none().w(112).child("STARTED")))
+      .when(showReq, (el) => el.child(cell(30, div()).child("REQ")))
+      .child(cell(44, div()).child("OUT"))
+      .when(showShare, (el) => el.child(cell(showBar ? 84 : 34, div()).child(showBar ? "SHARE" : "%")));
+    const shown = d.skills.slice(0, maxRows);
+    const rows = shown.map((s, i) => {
+      const running = s.name === d.active_skill;
+      const [skill, plugin] = skillLabel(s.name);
+      const share = grand > 0 ? s.output / grand : 0;
+      const crewShare = grand > 0 ? s.crew_output / grand : 0;
+      return h_flex().id(`skill-${s.name}`).h(20).px(10).gap(6).items_center()
+        .tooltip(skillTip(s))
+        .when(i % 2 === 1, (el) => el.bg(t.foreground + "08"))
+        // The plugin tag takes only the room the name leaves, so it goes first.
+        .child(h_flex().flex_1().min_w(0).gap(5).items_center()
+          .when(running, (el) => el.child(div().flex_none().text_size(9).text_color(YELLOW).child("▶")))
+          .child(div().min_w(0).truncate().font_semibold().text_color(running ? YELLOW : t.foreground).child(skill))
+          .when(Boolean(plugin), (el) => el.child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim).child(plugin))))
+        .when(showStarted, (el) => el.child(h_flex().flex_none().w(112).items_center().whitespace_nowrap().text_size(10.5).text_color(t.dim)
+          .child(div().child("typed "))
+          .child(num(div()).text_color(t.foreground).child(String(s.typed)))
+          .child(div().child(" · model "))
+          .child(num(div()).text_color(t.foreground).child(String(s.model_calls)))
+          .when(s.errors > 0, (el) => el.child(num(div().ml(4)).font_bold().text_color(RED).child(`✗${s.errors}`)))))
+        .when(showReq, (el) => el.child(num(cell(30, div())).child(String(s.requests))))
+        .child(num(cell(44, div())).font_bold().child(tokens(s.output)))
+        .when(showShare, (el) => el.child(showBar
+          ? h_flex().flex_none().w(84).gap(6).items_center()
+            .child(this.bar(t, [[share - crewShare, TRACE], [crewShare, PAPAYA]], 7))
+            .child(num(cell(32, div())).text_size(11).child(percent(share)))
+          : num(cell(34, div())).text_size(11).child(percent(share))));
+    });
+    const hidden = n - shown.length;
+    return v_flex()
+      .flex_none()
+      .child(this.section(t, "STRATEGY", `${n} ${n === 1 ? "skill" : "skills"} · ${grand > 0 ? percent(credited / grand) : "-"} of output`))
+      .child(head)
+      .children(rows)
+      .when(hidden > 0, (el) => el.child(div().px(10).h(18).text_size(10.5).text_color(t.dim).child(`+${hidden} more`)))
       .child(div().h(6));
   }
 
