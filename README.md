@@ -73,7 +73,7 @@ The `herdr-app-mod/` folder holds the screen as a mod for the Herdr desktop app 
 
 The mod puts the four lists in two tabbed panels under `TELEMETRY`. The upper panel holds `PIT CREW` and `STRATEGY`. The lower panel holds `TIMING TOWER` and `TEAM RADIO`. Click a title in a panel's header to show that list. The red bar marks the list that shows. Each title except `TEAM RADIO` has its row count, and a narrow pane drops the counts. Each mod copy remembers its picks in `localStorage`, and a new copy starts on `PIT CREW` and `TEAM RADIO`.
 
-A title shows only when its list has rows, and `TEAM RADIO` always shows. Without subagents and skills, the upper panel is gone. The upper panel grows to 5 crew rows or 6 skill rows, and it gives rows up in a short pane. The lower panel takes the rest of the pane. A list longer than its panel scrolls. `PIT CREW` lists the newest subagent first, so the running ones are at the top.
+A title shows only when its list has rows, and `TEAM RADIO` always shows. Without subagents and skills, the upper panel is gone. The panels have fixed heights: the upper one is always as tall as 5 crew rows, whichever tab shows and however many rows it has, and only shrinks when the pane is too short to hold it. The lower panel takes the rest of the pane. Each table scrolls inside its panel and shows its own scrollbar when it has more rows than fit. `PIT CREW` lists the newest subagent first, so the running ones are at the top.
 
 The mod runs the binary at the path in the `PITWALL` constant at the top of `herdr-app-mod/main.js`. If the repository is not at `~/Projects/pitwall`, change that path first.
 

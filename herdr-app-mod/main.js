@@ -2,7 +2,7 @@
 // Every number comes from `pitwall snapshot --json`; this file only draws it.
 
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, Scrollbar } from "gpui-base";
 import { exec, focused, panes, spaces, home, props, settings, theme } from "herdr";
 
 const PITWALL = "/home/gio1612/Projects/pitwall/target/release/pitwall";
@@ -21,8 +21,11 @@ const PAPAYA = "#ff8700";
 // The upper panel grows to this many rows of its tab, then scrolls. The lower
 // panel takes the height left, never less than LOWER_MIN: its header 22, a
 // column head 18, and six rows of 20.
-const CREW_ROWS = 5;
-const STRATEGY_ROWS = 6;
+// The upper panel: tab strip 22, column head 18, five 34-tall crew rows
+// (or eight skill rows), bottom gap 6. It only shrinks, down to UPPER_MIN,
+// when the pane is too short.
+const UPPER_H = 22 + 18 + 5 * 34 + 6;
+const UPPER_MIN = 22 + 18 + 2 * 34 + 6;
 const LOWER_MIN = 160;
 
 // The tab each panel shows until one is picked.
@@ -260,10 +263,11 @@ export default class Pitwall extends View {
     cx.notify();
   }
 
-  // A panel shows one tab: the picked one when it has rows, else the first.
-  // The upper panel takes the rows of its tab up to the tab's cap, and gives
-  // them up when the pane is short; the lower one takes the rest. Rows past
-  // the panel's height scroll.
+  // A panel shows one tab: the picked one when it has rows, else the default.
+  // Heights are fixed: the upper panel is always UPPER_H tall whatever its tab
+  // or row count (it only shrinks when the pane is too short to hold it), and
+  // the lower one takes the rest. Each table scrolls inside its panel with a
+  // scrollbar that is always shown.
   panel(t, num, side, tabs, width) {
     const shown = tabs.find((tab) => tab.key === this.picked[side])
       ?? tabs.find((tab) => tab.key === FIRST_TAB[side])
@@ -279,20 +283,18 @@ export default class Pitwall extends View {
       pick: many && tab !== shown ? (_e, cx) => this.choose(side, tab.key, cx) : null,
     }));
     const { head, rows } = shown.body();
+    const id = `list-${shown.key}`;
     const list = rows.length > 0
-      ? v_flex().id(`list-${shown.key}`).flex_1().min_h(0).overflow_y_scrollbar().when(!head, (el) => el.pt(2)).children(rows)
-      : div().px(10).py(6).text_color(t.dim).child(shown.empty);
+      ? div().flex_1().min_h(0).relative()
+        .child(v_flex().id(id).size_full().overflow_y_scroll().pr(8).when(!head, (el) => el.pt(2)).children(rows))
+        .child(Scrollbar.vertical(id).mode("always").absolute().inset_0())
+      : div().flex_1().px(10).py(6).text_color(t.dim).child(shown.empty);
     const body = v_flex()
       .child(this.section(t, num, heads, shown.note))
       .when(Boolean(head), (el) => el.child(head))
       .child(list);
     if (side === "lower") return body.flex_1().min_h(LOWER_MIN);
-    const fixed = 22 + (head ? 18 : 0) + 6;
-    return body
-      .h(fixed + Math.min(rows.length, shown.cap) * shown.rowH)
-      .flex_shrink(1)
-      .min_h(fixed + Math.min(rows.length, 2) * shown.rowH)
-      .child(div().flex_none().h(6));
+    return body.h(UPPER_H).flex_shrink(1).min_h(UPPER_MIN).child(div().flex_none().h(6));
   }
 
   header(t, num, width) {
@@ -487,8 +489,8 @@ export default class Pitwall extends View {
         .when(hasCrew, (el) => el.child(div().h(1).my(2).bg(t.border)).child(split)));
   }
 
-  // Each list below is a tab: {key, title, short, count, note, rowH, cap,
-  // empty, body}, and body() builds its column head (or null) and its rows.
+  // Each list below is a tab: {key, title, short, count, note, empty, body},
+  // and body() builds its column head (or null) and its rows.
 
   crew(t, num, d, width) {
     const running = d.crew.filter((c) => c.state === "running").length;
@@ -499,8 +501,6 @@ export default class Pitwall extends View {
       short: "CREW",
       count: n,
       note: `${n} ${n === 1 ? "agent" : "agents"} · ${running} running`,
-      rowH: 34,
-      cap: CREW_ROWS,
       body: () => this.crewRows(t, num, d, width),
     };
   }
@@ -554,8 +554,6 @@ export default class Pitwall extends View {
       title: "STRATEGY",
       count: n,
       note: `${n} ${n === 1 ? "skill" : "skills"} · ${grand > 0 ? percent(credited / grand) : "-"} of output`,
-      rowH: 20,
-      cap: STRATEGY_ROWS,
       body: () => this.strategyRows(t, num, d, width),
     };
   }
@@ -617,7 +615,6 @@ export default class Pitwall extends View {
       short: "TOWER",
       count: d.tools.length,
       note: `${calls} calls · ${d.tools.length} tools`,
-      rowH: 20,
       body: () => this.towerRows(t, num, d, width),
     };
   }
@@ -660,7 +657,6 @@ export default class Pitwall extends View {
       short: "RADIO",
       count: null,
       note: "tool calls · newest first",
-      rowH: 20,
       empty: "Radio silence",
       body: () => this.radioRows(t, num, d, width),
     };
