@@ -124,14 +124,22 @@ fn render_header(frame: &mut Frame, area: Rect, view: &View) {
 
     let state = t.car_state(view.now);
     let blink = view.now.timestamp() % 2 == 0;
+    let crew_running = view
+        .team
+        .crew()
+        .iter()
+        .filter(|m| m.state(view.now) == CrewState::Running)
+        .count();
+    let car_resting = matches!(state, CarState::Idle | CarState::Parked { .. });
     let (light, label) = match state {
         _ if view.session.is_none() => (DIM, "NO SIGNAL".to_owned()),
+        _ if car_resting && crew_running > 0 => (PAPAYA, format!("CREW AT WORK ×{crew_running}")),
         CarState::Idle => (DIM, "IDLE".to_owned()),
         CarState::Parked { minutes } => (DIM, format!("PARKED · {} ago", since(minutes))),
         CarState::Thinking => (GREEN, "THINKING".to_owned()),
         CarState::ToolRunning(tool) => (YELLOW, format!("TOOL {}", tool_label(tool))),
     };
-    let running = matches!(state, CarState::Thinking | CarState::ToolRunning(_));
+    let running = !car_resting || crew_running > 0;
     let dot = if running && blink { "○" } else { "●" };
     let left = Line::from(vec![
         Span::styled(" PITWALL ", Style::new().fg(Color::White).bg(F1_RED).bold()),
@@ -688,6 +696,7 @@ mod tests {
             "Review the diff",
             "opus·xhigh",
             "CAR 100  CREW 445  TOTAL 545",
+            "CREW AT WORK ×1",
         ] {
             assert!(screen.contains(text), "missing {text:?} in\n{screen}");
         }

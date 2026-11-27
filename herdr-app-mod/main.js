@@ -77,6 +77,8 @@ function light(feed, t) {
   const car = feed.data.car_state;
   if (car.kind === "thinking") return { color: GREEN, label: "THINKING", live: true };
   if (car.kind === "tool") return { color: YELLOW, label: `TOOL ${toolLabel(car.tool)}`, live: true };
+  const crewRunning = (feed.data.crew ?? []).filter((c) => c.state === "running").length;
+  if (crewRunning > 0) return { color: PAPAYA, label: `CREW AT WORK ×${crewRunning}`, live: true };
   if (car.kind === "parked") return { color: t.dim, label: `PARKED · ${since(car.idle_minutes)} ago`, live: false };
   return { color: t.dim, label: "IDLE", live: false };
 }
