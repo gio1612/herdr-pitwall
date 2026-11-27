@@ -80,6 +80,9 @@ pub enum SkillStart {
     /// The model called the `Skill` tool. The call's result says whether
     /// the skill loaded.
     Model { tool_use_id: String },
+    /// The model read `file`, a file in the skill's folder, with the `Read`
+    /// tool. Agents that the `Skill` tool refuses load a skill this way.
+    Read { file: String },
 }
 
 impl Record {
@@ -302,18 +305,52 @@ fn parse_assistant(v: &Value) -> Vec<Record> {
                 summary: summarize(name, &block["input"]),
                 ts,
             });
-            if name == "Skill"
-                && let Some(skill) = block["input"]["skill"].as_str()
-            {
-                records.push(Record::SkillUse {
-                    name: skill.to_owned(),
-                    how: SkillStart::Model { tool_use_id: id.to_owned() },
-                    ts,
-                });
+            let input = &block["input"];
+            let start = match name {
+                "Skill" => input["skill"]
+                    .as_str()
+                    .map(|skill| (skill.to_owned(), SkillStart::Model { tool_use_id: id.to_owned() })),
+                "Read" | "NotebookRead" => input["file_path"]
+                    .as_str()
+                    .or(input["notebook_path"].as_str())
+                    .and_then(|file| Some((skill_of_path(file)?, SkillStart::Read { file: file.to_owned() }))),
+                _ => None,
+            };
+            if let Some((name, how)) = start {
+                records.push(Record::SkillUse { name, how, ts });
             }
         }
     }
     records
+}
+
+/// The skill whose folder holds `path`, named as Claude Code names it:
+/// `plugin:skill` for a plugin's skill, `skill` for a user or project skill.
+/// None for a path outside every skill folder. The first `skills/<skill>`
+/// with a known place above it and a file below it decides:
+///
+/// | Path | Skill |
+/// | --- | --- |
+/// | `…/plugins/cache/<marketplace>/<plugin>/<version>/skills/<skill>/…` | `plugin:skill` |
+/// | `…/plugins/marketplaces/<marketplace>/skills/<skill>/…` | `skill`: the plugin's name is not in the path |
+/// | `…/plugins/…/<plugin>/skills/<skill>/…` | `plugin:skill` |
+/// | `…/.claude/skills/<skill>/…` | `skill` |
+pub fn skill_of_path(path: &str) -> Option<String> {
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    (1..parts.len().saturating_sub(2))
+        .filter(|&i| parts[i] == "skills")
+        .find_map(|i| {
+            let skill = parts[i + 1];
+            if parts[i - 1] == ".claude" {
+                return Some(skill.to_owned());
+            }
+            let plugins = parts[..i].iter().position(|&p| p == "plugins")?;
+            Some(match &parts[plugins + 1..i] {
+                ["cache", _, plugin, _] => format!("{plugin}:{skill}"),
+                [] | ["marketplaces", _] => skill.to_owned(),
+                [.., plugin] => format!("{plugin}:{skill}"),
+            })
+        })
 }
 
 const SUMMARY_MAX: usize = 120;
@@ -535,7 +572,7 @@ pub fn cache_dir() -> Option<PathBuf> {
 /// The shape of the cached records. Raise it whenever `Record` changes, so
 /// a file an older pitwall wrote is parsed again rather than misread. Files
 /// from before the version existed lack the field and fail to parse.
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
 struct Cached {
@@ -899,29 +936,38 @@ mod tests {
         );
         append(&subagents.join("agent-a1.meta.json"), r#"{"finished":true}"#);
 
-        // What pitwall wrote before skills: no version, no skill, and here a
-        // different output so a hit would show.
+        // What older pitwalls wrote, each with a different output so a hit
+        // would show: before skills, no version and no skill; before skill
+        // reads, version 2.
         let meta = fs::metadata(&transcript).unwrap();
-        let old = serde_json::json!({
-            "len": meta.len(),
-            "modified": meta.modified().unwrap(),
-            "offset": meta.len(),
-            "records": [{ "Request": {
-                "request_id": "r1", "ts": "2026-01-01T10:00:01Z", "model": null, "turn_ended": false,
-                "usage": { "input": 0, "output": 99, "cache_read": 0, "cache_write": 0, "thinking": 0 },
-            } }],
-        });
-        fs::create_dir_all(&cache).unwrap();
-        fs::write(cache.join(format!("{}.json", slug(&transcript))), old.to_string()).unwrap();
-
+        let old = |version: Option<u32>| {
+            let mut old = serde_json::json!({
+                "len": meta.len(),
+                "modified": meta.modified().unwrap(),
+                "offset": meta.len(),
+                "records": [{ "Request": {
+                    "request_id": "r1", "ts": "2026-01-01T10:00:01Z", "model": null, "turn_ended": false,
+                    "usage": { "input": 0, "output": 99, "cache_read": 0, "cache_write": 0, "thinking": 0 },
+                } }],
+            });
+            if let Some(version) = version {
+                old["version"] = version.into();
+                old["records"][0]["Request"]["skill"] = "pdf".into();
+            }
+            old.to_string()
+        };
         let read = || {
             let mut tail = Tail::new(project.clone()).with_cache(Some(cache.clone()));
             tail.poll().unwrap().crew.remove(0).records
         };
-        for _ in 0..2 {
-            match read().as_slice() {
-                [Record::Request { usage, skill, .. }] => assert_eq!((usage.output, skill.as_deref()), (5, Some("pdf"))),
-                other => panic!("expected one request, got {other:?}"),
+        fs::create_dir_all(&cache).unwrap();
+        for version in [None, Some(2)] {
+            fs::write(cache.join(format!("{}.json", slug(&transcript))), old(version)).unwrap();
+            for _ in 0..2 {
+                match read().as_slice() {
+                    [Record::Request { usage, skill, .. }] => assert_eq!((usage.output, skill.as_deref()), (5, Some("pdf"))),
+                    other => panic!("expected one request, got {other:?}"),
+                }
             }
         }
     }
@@ -969,5 +1015,67 @@ mod tests {
         assert_eq!(call("Skill", r#"{"skill":"pdf"}"#), "pdf");
         assert_eq!(call("WebFetch", r#"{"url":"https://docs.rs:443/ratatui?x=1"}"#), "docs.rs");
         assert_eq!(call("TodoWrite", r#"{"todos":[]}"#), "");
+    }
+
+    #[test]
+    fn a_file_in_a_skill_folder_names_its_skill() {
+        let cases = [
+            // The plugin cache, as Claude Code installs a plugin.
+            ("/home/me/.claude/plugins/cache/cursor-plugins/pstack/0.15.48/skills/poteto-mode/SKILL.md", Some("pstack:poteto-mode")),
+            ("/home/me/.claude/plugins/cache/econ-ignition/econ/1.2.0/skills/ignition-resources/SKILL.md", Some("econ:ignition-resources")),
+            // Any file deep in the folder counts for the skill.
+            ("/home/me/.claude/plugins/cache/cursor-plugins/pstack/0.15.48/skills/poteto-mode/playbooks/feature.md", Some("pstack:poteto-mode")),
+            ("/home/me/.claude/plugins/cache/m/p/1.0/skills/pdf/references/forms/fields.md", Some("p:pdf")),
+            // Marketplace checkouts: the folder above `skills` is the plugin,
+            // except at the marketplace root, whose plugin name is not in the path.
+            ("/home/me/.claude/plugins/marketplaces/cursor-plugins/pstack/skills/unslop/SKILL.md", Some("pstack:unslop")),
+            ("/home/me/.claude/plugins/marketplaces/official/plugins/figma/skills/figma-use/SKILL.md", Some("figma:figma-use")),
+            ("/home/me/.claude/plugins/marketplaces/obsidian-skills/skills/defuddle/SKILL.md", Some("defuddle")),
+            // User and project skills have no plugin.
+            ("/home/me/.claude/skills/technical-writing/SKILL.md", Some("technical-writing")),
+            ("/home/me/Projects/app/.claude/skills/deploy/SKILL.md", Some("deploy")),
+            ("/home/me/Projects/app/./.claude/skills/deploy/steps/run.md", Some("deploy")),
+            // Not a skill: no known place above `skills`, no file below the
+            // skill's folder, or no `skills` at all.
+            ("/home/me/Projects/pitwall/skills/notes/a.md", None),
+            ("/home/me/.claude/skills/technical-writing", None),
+            ("/home/me/.claude/plugins/cache/m/p/1.0/skills", None),
+            ("/home/me/Projects/pitwall/src/transcript.rs", None),
+            ("/home/me/.claude/CLAUDE.md", None),
+            ("", None),
+        ];
+        for (path, skill) in cases {
+            assert_eq!(skill_of_path(path).as_deref(), skill, "{path}");
+        }
+    }
+
+    #[test]
+    fn reading_a_skill_file_starts_the_skill() {
+        let read = |tool: &str, input: &str| {
+            let line = format!(
+                r#"{{"type":"assistant","timestamp":"2026-01-01T10:00:00Z","message":{{"content":[{{"type":"tool_use","id":"t","name":"{tool}","input":{input}}}]}}}}"#
+            );
+            Parser::new(Source::Subagent)
+                .line(&line)
+                .into_iter()
+                .filter_map(|r| match r {
+                    Record::SkillUse { name, how, .. } => Some((name, how)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let file = "/h/.claude/plugins/cache/cursor-plugins/pstack/0.15.48/skills/poteto-mode/worker.md";
+        assert_eq!(
+            read("Read", &format!(r#"{{"file_path":"{file}","limit":80}}"#)),
+            [("pstack:poteto-mode".to_owned(), SkillStart::Read { file: file.to_owned() })]
+        );
+        assert_eq!(
+            read("NotebookRead", r#"{"notebook_path":"/h/.claude/skills/charts/demo.ipynb"}"#),
+            [("charts".to_owned(), SkillStart::Read { file: "/h/.claude/skills/charts/demo.ipynb".to_owned() })]
+        );
+        // Other files, and other tools on a skill file, start nothing.
+        assert_eq!(read("Read", r#"{"file_path":"/repo/README.md"}"#), []);
+        assert_eq!(read("Edit", &format!(r#"{{"file_path":"{file}"}}"#)), []);
+        assert_eq!(read("Bash", &format!(r#"{{"command":"cat {file}"}}"#)), []);
     }
 }

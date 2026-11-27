@@ -1,6 +1,6 @@
 //! Session telemetry, folded from transcript records. Pure: no IO, no clock.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use crate::transcript::{CrewMeta, Poll, Record, SkillStart, Ts, Usage};
 
@@ -69,6 +69,14 @@ pub struct SkillStats {
     pub model_calls: u32,
     /// Model calls whose result was an error.
     pub errors: u32,
+    /// Files of the skill's folder read with the `Read` tool, each counted
+    /// once per transcript: a transcript that reads a file again adds
+    /// nothing, and two transcripts that read it add two.
+    pub reads: u32,
+    /// The distinct files behind `reads`.
+    pub read_files: BTreeSet<String>,
+    /// Crew members that read a file of the skill.
+    pub read_by_crew: u32,
     /// Requests Claude Code credits to the skill, each counted once.
     pub requests: usize,
     pub usage: Usage,
@@ -84,10 +92,18 @@ impl SkillStats {
         self.last_ts = Some(self.last_ts.map_or(ts, |t| t.max(ts)));
     }
 
-    fn add(&mut self, other: &SkillStats) {
+    /// Starts of every kind.
+    pub fn starts(&self) -> u32 {
+        self.typed + self.model_calls + self.reads
+    }
+
+    fn add(&mut self, other: SkillStats) {
         self.typed += other.typed;
         self.model_calls += other.model_calls;
         self.errors += other.errors;
+        self.reads += other.reads;
+        self.read_files.extend(other.read_files);
+        self.read_by_crew += other.read_by_crew;
         self.requests += other.requests;
         self.usage = self.usage.add(other.usage);
         self.crew_output += other.crew_output;
@@ -212,6 +228,11 @@ impl Telemetry {
                         stats.model_calls += 1;
                         if let Some(call) = self.pending.get_mut(&tool_use_id) {
                             call.skill = Some(name);
+                        }
+                    }
+                    SkillStart::Read { file } => {
+                        if stats.read_files.insert(file) {
+                            stats.reads += 1;
                         }
                     }
                 }
@@ -473,17 +494,26 @@ impl Team {
         self.car.totals().add(self.crew_totals())
     }
 
-    /// The skills of car and crew in one table, most output first.
+    /// The skills of car and crew in one table, most output first, then
+    /// most starts.
     pub fn skills(&self) -> Vec<(&str, SkillStats)> {
         let mut skills = self.car.skills();
         for m in &self.crew {
             for (name, stats) in m.telemetry.skills() {
-                let crew = SkillStats { crew_output: stats.usage.output, ..stats };
-                skills.entry(name).or_default().add(&crew);
+                let crew = SkillStats {
+                    crew_output: stats.usage.output,
+                    read_by_crew: u32::from(stats.reads > 0),
+                    ..stats
+                };
+                skills.entry(name).or_default().add(crew);
             }
         }
         let mut skills: Vec<_> = skills.into_iter().collect();
-        skills.sort_by(|a, b| b.1.usage.output.cmp(&a.1.usage.output).then(a.0.cmp(b.0)));
+        skills.sort_by(|a, b| {
+            (b.1.usage.output, b.1.starts())
+                .cmp(&(a.1.usage.output, a.1.starts()))
+                .then(a.0.cmp(b.0))
+        });
         skills
     }
 
@@ -764,6 +794,7 @@ mod tests {
                         crew_output: 220,
                         first_ts: ts("10:00:06"),
                         last_ts: ts("10:01:20"),
+                        ..SkillStats::default()
                     }
                 ),
                 // Typed. Its one request, req_1, is written as two lines.
@@ -804,6 +835,81 @@ mod tests {
         // /model and /init are commands, not skills, and the requests credited
         // to no skill stay out of the table.
         assert_eq!(team.grand_totals().output, 457);
+    }
+
+    #[test]
+    fn skill_file_reads_count_once_per_file_and_transcript() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reads");
+        let mut team = Team::default();
+        team.apply(Tail::new(dir).poll().unwrap());
+        let usage = |input, output, cache_read, cache_write| Usage { input, output, cache_read, cache_write, thinking: 0 };
+        let ts = |time| Some(at(time));
+        let files = |names: &[&str]| -> BTreeSet<String> {
+            let folder = "/home/me/.claude/plugins/cache/cursor-plugins/pstack/0.15.48/skills/poteto-mode";
+            names.iter().map(|name| format!("{folder}/{name}")).collect()
+        };
+        assert_eq!(
+            team.skills(),
+            [
+                // One row for the typed command, the credited requests and
+                // every read: the read path gives the same id. The car reads
+                // SKILL.md twice (1), a1 reads three files, worker.md twice
+                // (3), and b2 reads SKILL.md (1).
+                (
+                    "pstack:poteto-mode",
+                    SkillStats {
+                        typed: 1,
+                        reads: 5,
+                        read_files: files(&["SKILL.md", "playbooks/feature.md", "worker.md"]),
+                        read_by_crew: 2,
+                        // req_1 and req_2 in the car, req_b1 in b2.
+                        requests: 3,
+                        usage: usage(17, 190, 5_000, 800),
+                        crew_output: 40,
+                        first_ts: ts("10:00:00"),
+                        last_ts: ts("10:00:31"),
+                        ..SkillStats::default()
+                    }
+                ),
+                // Skills with only reads still get a row; the tie on output
+                // and starts goes by name. b2 reads deploy twice.
+                (
+                    "deploy",
+                    SkillStats {
+                        reads: 1,
+                        read_files: ["/repo/.claude/skills/deploy/SKILL.md".to_owned()].into(),
+                        read_by_crew: 1,
+                        first_ts: ts("10:00:33"),
+                        last_ts: ts("10:00:40"),
+                        ..SkillStats::default()
+                    }
+                ),
+                (
+                    "technical-writing",
+                    SkillStats {
+                        reads: 1,
+                        read_files: ["/home/me/.claude/skills/technical-writing/SKILL.md".to_owned()].into(),
+                        read_by_crew: 1,
+                        first_ts: ts("10:00:15"),
+                        last_ts: ts("10:00:15"),
+                        ..SkillStats::default()
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn skills_tied_on_output_rank_by_starts() {
+        let mut t = Telemetry::default();
+        let start = |name: &str, how| Record::SkillUse { name: name.into(), how, ts: at("10:00:00") };
+        let read = |file: &str| SkillStart::Read { file: file.into() };
+        t.apply(start("a-once", SkillStart::Typed));
+        t.apply(start("b-twice", SkillStart::Typed));
+        t.apply(start("b-twice", read("/h/.claude/skills/b-twice/SKILL.md")));
+        let team = Team { car: t, crew: Vec::new() };
+        let names: Vec<_> = team.skills().into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["b-twice", "a-once"]);
     }
 
     #[test]
