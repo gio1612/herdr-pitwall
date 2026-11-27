@@ -1,23 +1,33 @@
 mod telemetry;
 mod transcript;
+mod ui;
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use telemetry::{CarState, Telemetry};
 use transcript::Tail;
 
 const USAGE: &str = "\
-usage: pitwall snapshot [--cwd DIR]
+usage: pitwall [pane] [--cwd DIR]    live pitwall screen (q or Esc quits)
+       pitwall snapshot [--cwd DIR]  plain-text dump of the same telemetry
+       pitwall open                  herdr action: open the pane beside the focused pane
 
 Shows telemetry for the newest Claude Code session started in DIR.
 DIR defaults to $PITWALL_CWD, then the focused herdr pane's cwd, then the
 current directory. $PITWALL_CONTEXT_LIMIT sets the context window (default 200000).";
 
 const DEFAULT_CONTEXT_LIMIT: u64 = 200_000;
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 enum Command {
+    Pane,
     Snapshot,
+    Open,
+    Help,
 }
 
 struct Args {
@@ -29,18 +39,30 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut command = None;
     let mut cwd = None;
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "snapshot" if command.is_none() => command = Some(Command::Snapshot),
-            "--cwd" => cwd = Some(PathBuf::from(args.next().ok_or("--cwd needs a directory")?)),
+        let next = match arg.as_str() {
+            "pane" => Command::Pane,
+            "snapshot" => Command::Snapshot,
+            "open" => Command::Open,
+            "-h" | "--help" | "help" => Command::Help,
+            "--cwd" => {
+                cwd = Some(PathBuf::from(args.next().ok_or("--cwd needs a directory")?));
+                continue;
+            }
             other => return Err(format!("unexpected argument: {other}")),
+        };
+        if command.replace(next).is_some() {
+            return Err("give one command".to_owned());
         }
     }
-    let command = command.ok_or("missing command")?;
-    Ok(Args { command, cwd })
+    Ok(Args {
+        command: command.unwrap_or(Command::Pane),
+        cwd,
+    })
 }
 
-/// The project folder to watch: the flag, then the env herdr passes to the
-/// pane, then the pane that was focused when the plugin ran.
+/// The project folder to watch: the flag, then $PITWALL_CWD (the `open`
+/// action sets it), then the pane focused when herdr ran this command, then
+/// the current directory.
 fn resolve_cwd(flag: Option<PathBuf>) -> Result<PathBuf, String> {
     let from_context = || {
         let json = std::env::var("HERDR_PLUGIN_CONTEXT_JSON").ok()?;
@@ -81,12 +103,110 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), String> {
     let args = parse_args(std::env::args().skip(1)).map_err(|e| format!("{e}\n\n{USAGE}"))?;
-    let limit = context_limit()?;
-    let cwd = resolve_cwd(args.cwd)?;
-    let dir = transcript::project_dir(&cwd).ok_or("HOME is not set")?;
+    let watch = || -> Result<(PathBuf, Tail, u64), String> {
+        let cwd = resolve_cwd(args.cwd.clone())?;
+        let dir = transcript::project_dir(&cwd).ok_or("HOME is not set")?;
+        Ok((cwd, Tail::new(dir), context_limit()?))
+    };
     match args.command {
-        Command::Snapshot => snapshot(&cwd, Tail::new(dir), limit),
+        Command::Help => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        Command::Open => open_pane(),
+        Command::Snapshot => {
+            let (cwd, tail, limit) = watch()?;
+            snapshot(&cwd, tail, limit)
+        }
+        Command::Pane => {
+            let (cwd, tail, limit) = watch()?;
+            pane(&cwd, tail, limit).map_err(|e| format!("terminal: {e}"))
+        }
     }
+}
+
+/// The herdr action: open the pitwall pane to the right of the focused pane,
+/// watching that pane's folder.
+fn open_pane() -> Result<(), String> {
+    let json = std::env::var("HERDR_PLUGIN_CONTEXT_JSON")
+        .map_err(|_| "HERDR_PLUGIN_CONTEXT_JSON is not set; run this as a herdr plugin action")?;
+    let context: serde_json::Value =
+        serde_json::from_str(&json).map_err(|e| format!("HERDR_PLUGIN_CONTEXT_JSON: {e}"))?;
+    let cwd = context["focused_pane_cwd"]
+        .as_str()
+        .ok_or("the herdr context has no focused pane cwd")?;
+
+    let herdr = std::env::var_os("HERDR_BIN_PATH").unwrap_or_else(|| "herdr".into());
+    let mut command = std::process::Command::new(&herdr);
+    command.args([
+        "plugin", "pane", "open", "--plugin", "pitwall", "--entrypoint", "pitwall",
+        "--placement", "split", "--direction", "right", "--no-focus", "--cwd", cwd,
+        "--env",
+    ]);
+    command.arg(format!("PITWALL_CWD={cwd}"));
+    if let Some(pane) = context["focused_pane_id"].as_str() {
+        command.args(["--target-pane", pane]);
+    }
+    let status = command
+        .status()
+        .map_err(|e| format!("{}: {e}", Path::new(&herdr).display()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("herdr plugin pane open failed: {status}"))
+    }
+}
+
+fn pane(cwd: &Path, mut tail: Tail, limit: u64) -> io::Result<()> {
+    let mut terminal = ratatui::init();
+    let mut telemetry = Telemetry::default();
+    let result = loop {
+        let error = match tail.poll() {
+            Ok(poll) => {
+                if poll.restarted {
+                    telemetry = Telemetry::default();
+                }
+                for record in poll.records {
+                    telemetry.apply(record);
+                }
+                None
+            }
+            Err(e) => Some(format!("{}: {e}", tail.dir().display())),
+        };
+        let view = ui::View {
+            telemetry: &telemetry,
+            cwd,
+            transcripts: tail.dir(),
+            session: tail.session(),
+            error: error.as_deref(),
+            context_limit: limit,
+            now: chrono::Utc::now(),
+        };
+        if let Err(e) = terminal.draw(|frame| ui::render(frame, &view)) {
+            break Err(e);
+        }
+        match quit_requested() {
+            Ok(false) => {}
+            Ok(true) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    };
+    ratatui::restore();
+    result
+}
+
+/// Waits up to one poll interval for a key; true when it asks to quit.
+fn quit_requested() -> io::Result<bool> {
+    if !event::poll(POLL_INTERVAL)? {
+        return Ok(false);
+    }
+    Ok(match event::read()? {
+        Event::Key(key) if key.kind == KeyEventKind::Press => {
+            matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
+                || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        }
+        _ => false,
+    })
 }
 
 fn snapshot(cwd: &Path, mut tail: Tail, limit: u64) -> Result<(), String> {
@@ -151,7 +271,7 @@ fn snapshot(cwd: &Path, mut tail: Tail, limit: u64) -> Result<(), String> {
     for entry in t.radio().take(10) {
         println!(
             "  {} {:<12} {:<9} {:>7} {}",
-            entry.ts.format("%H:%M:%S"),
+            entry.ts.with_timezone(&chrono::Local).format("%H:%M:%S"),
             entry.tool,
             format!("{:?}", entry.status),
             entry.duration_ms.map_or("-".into(), |ms| format!("{ms}ms")),

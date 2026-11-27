@@ -1,0 +1,563 @@
+//! Draws telemetry as an F1 pitwall screen. Reads a `View`, writes a frame.
+
+use std::path::Path;
+
+use chrono::Local;
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Cell, Paragraph, Row, Sparkline, Table};
+
+use crate::telemetry::{CallStatus, CarState, Telemetry, ToolStats};
+use crate::transcript::Ts;
+
+pub struct View<'a> {
+    pub telemetry: &'a Telemetry,
+    pub cwd: &'a Path,
+    pub transcripts: &'a Path,
+    pub session: Option<&'a Path>,
+    pub error: Option<&'a str>,
+    pub context_limit: u64,
+    pub now: Ts,
+}
+
+const BG: Color = Color::Rgb(10, 10, 13);
+const TEXT: Color = Color::Rgb(232, 232, 236);
+const DIM: Color = Color::Rgb(122, 122, 136);
+const TRACK: Color = Color::Rgb(38, 38, 48);
+const BAND: Color = Color::Rgb(24, 24, 32);
+const F1_RED: Color = Color::Rgb(225, 6, 0);
+const PURPLE: Color = Color::Rgb(178, 102, 255);
+const GREEN: Color = Color::Rgb(0, 214, 100);
+const YELLOW: Color = Color::Rgb(255, 214, 0);
+const TRACE: Color = Color::Rgb(0, 200, 220);
+const HARD_WHITE: Color = Color::Rgb(240, 240, 240);
+
+const TOWER_MAX_ROWS: usize = 8;
+
+pub fn render(frame: &mut Frame, view: &View) {
+    let area = frame.area();
+    frame.render_widget(Block::new().style(Style::new().bg(BG).fg(TEXT)), area);
+    let t = view.telemetry;
+
+    if view.session.is_none() || view.error.is_some() {
+        let [header, body] = Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).areas(area);
+        render_header(frame, header, view);
+        render_no_signal(frame, body, view);
+        return;
+    }
+
+    let tower_rows = t.tools_ranked().len().clamp(1, TOWER_MAX_ROWS) as u16;
+    let spark_height = match area.height {
+        32.. => 4,
+        26.. => 2,
+        _ => 0,
+    };
+    let show_tower = area.height >= 18;
+    let mut constraints = vec![
+        Constraint::Length(2),
+        Constraint::Length(2),
+        Constraint::Length(3 + spark_height),
+    ];
+    if show_tower {
+        constraints.push(Constraint::Length(2 + tower_rows));
+    }
+    constraints.push(Constraint::Min(0));
+    let areas = Layout::vertical(constraints).split(area);
+
+    render_header(frame, areas[0], view);
+    render_gauges(frame, areas[1], view);
+    render_telemetry(frame, areas[2], view, spark_height);
+    if show_tower {
+        render_tower(frame, areas[3], t);
+    }
+    render_radio(frame, areas[areas.len() - 1], view);
+}
+
+/// Which side of a split row stays whole when the row is short of space.
+enum Keep {
+    /// The right side is dropped rather than cut.
+    Left,
+    /// The left side is cut.
+    Right,
+}
+
+fn render_split_row(frame: &mut Frame, area: Rect, left: Line, right: Line, keep: Keep) {
+    let room = usize::from(area.width);
+    let right_width = match keep {
+        Keep::Right => right.width().min(room),
+        Keep::Left if left.width() + 1 + right.width() <= room => right.width(),
+        Keep::Left => 0,
+    } as u16;
+    let [l, _, r] = Layout::horizontal([
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(right_width),
+    ])
+    .areas(area);
+    frame.render_widget(Paragraph::new(left), l);
+    frame.render_widget(Paragraph::new(right).alignment(Alignment::Right), r);
+}
+
+fn render_header(frame: &mut Frame, area: Rect, view: &View) {
+    let t = view.telemetry;
+    let [top, bottom] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
+
+    let state = t.car_state();
+    let blink = view.now.timestamp() % 2 == 0;
+    let (light, label) = match state {
+        _ if view.session.is_none() => (DIM, "NO SIGNAL".to_owned()),
+        CarState::Idle => (DIM, "IDLE".to_owned()),
+        CarState::Thinking => (GREEN, "THINKING".to_owned()),
+        CarState::ToolRunning(tool) => (YELLOW, format!("TOOL {}", tool_label(tool))),
+    };
+    let dot = if state != CarState::Idle && blink { "○" } else { "●" };
+    let left = Line::from(vec![
+        Span::styled(" PITWALL ", Style::new().fg(Color::White).bg(F1_RED).bold()),
+        Span::raw(" "),
+        Span::styled(dot, Style::new().fg(light)),
+        Span::styled(format!(" {label}"), Style::new().fg(light).bold()),
+    ]);
+
+    let clock = match (t.first_ts(), t.last_ts()) {
+        (Some(first), Some(last)) => {
+            let end = if state == CarState::Idle { last } else { view.now.max(last) };
+            race_clock((end - first).num_seconds())
+        }
+        _ => race_clock(0),
+    };
+    let right = Line::from(vec![
+        Span::styled("LAP ", Style::new().fg(DIM)),
+        Span::styled(t.laps().to_string(), Style::new().fg(TEXT).bold()),
+        Span::raw("  "),
+        Span::styled(clock, Style::new().fg(YELLOW).bold()),
+        Span::raw(" "),
+    ]);
+    render_split_row(frame, top, left, right, Keep::Left);
+
+    let title = t
+        .title()
+        .map(str::to_owned)
+        .unwrap_or_else(|| view.cwd.display().to_string());
+    render_split_row(
+        frame,
+        bottom,
+        Line::from(Span::styled(format!(" {title}"), Style::new().fg(TEXT))),
+        Line::from(Span::styled(
+            format!("{} ", t.model().unwrap_or("-")),
+            Style::new().fg(TRACE),
+        )),
+        Keep::Right,
+    );
+}
+
+fn render_no_signal(frame: &mut Frame, area: Rect, view: &View) {
+    let mut lines = vec![
+        Line::default(),
+        Line::from(Span::styled("NO SIGNAL", Style::new().fg(F1_RED).bold())),
+        Line::default(),
+        Line::from(Span::styled("Waiting for a Claude Code session in", Style::new().fg(DIM))),
+        Line::from(Span::styled(view.cwd.display().to_string(), Style::new().fg(TEXT))),
+        Line::default(),
+        Line::from(Span::styled("Transcripts", Style::new().fg(DIM))),
+        Line::from(Span::styled(view.transcripts.display().to_string(), Style::new().fg(TEXT))),
+    ];
+    if let Some(error) = view.error {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(error.to_owned(), Style::new().fg(F1_RED))));
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .alignment(Alignment::Center)
+            .wrap(ratatui::widgets::Wrap { trim: true }),
+        area,
+    );
+}
+
+fn section(frame: &mut Frame, area: Rect, title: &str, note: String) {
+    frame.render_widget(Block::new().style(Style::new().bg(BAND)), area);
+    let left = Line::from(vec![
+        Span::styled("▌", Style::new().fg(F1_RED)),
+        Span::styled(title.to_owned(), Style::new().fg(TEXT).bold()),
+    ]);
+    let right = Line::from(Span::styled(format!("{note} "), Style::new().fg(DIM)));
+    render_split_row(frame, area, left, right, Keep::Left);
+}
+
+/// A flat telemetry bar on a dark track, with eighth-cell resolution.
+fn bar(width: u16, ratio: f64, color: Color) -> Vec<Span<'static>> {
+    const PARTIAL: [&str; 8] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
+    let width = usize::from(width);
+    let eighths = (ratio.clamp(0.0, 1.0) * (width * 8) as f64).round() as usize;
+    let (full, rest) = (eighths / 8, eighths % 8);
+    let mut spans = vec![Span::styled("█".repeat(full), Style::new().fg(color))];
+    let mut used = full;
+    if rest > 0 && used < width {
+        spans.push(Span::styled(PARTIAL[rest], Style::new().fg(color).bg(TRACK)));
+        used += 1;
+    }
+    spans.push(Span::styled(" ".repeat(width - used), Style::new().bg(TRACK)));
+    spans
+}
+
+fn gauge_row(frame: &mut Frame, area: Rect, label: &str, ratio: f64, color: Color, readout: Vec<Span<'static>>) {
+    let readout = Line::from(readout);
+    let [name, track, value] = Layout::horizontal([
+        Constraint::Length(7),
+        Constraint::Min(0),
+        Constraint::Length(readout.width() as u16 + 2),
+    ])
+    .areas(area);
+    frame.render_widget(Paragraph::new(Span::styled(format!(" {label}"), Style::new().fg(DIM).bold())), name);
+    frame.render_widget(Paragraph::new(Line::from(bar(track.width, ratio, color))), track);
+    frame.render_widget(Paragraph::new(readout).alignment(Alignment::Right), value);
+}
+
+fn render_gauges(frame: &mut Frame, area: Rect, view: &View) {
+    let t = view.telemetry;
+    let [fuel, tyres] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
+
+    let used = t.context_used();
+    let fill = used as f64 / view.context_limit as f64;
+    let fuel_color = match fill {
+        f if f >= 0.8 => F1_RED,
+        f if f >= 0.5 => YELLOW,
+        _ => GREEN,
+    };
+    gauge_row(
+        frame,
+        fuel,
+        "FUEL",
+        fill,
+        fuel_color,
+        vec![
+            Span::styled(format!("{:>3.0}% ", fill * 100.0), Style::new().fg(fuel_color).bold()),
+            Span::styled(
+                format!("{}/{} ctx", tokens(used), tokens(view.context_limit)),
+                Style::new().fg(DIM),
+            ),
+        ],
+    );
+
+    let hit = t.cache_hit_rate();
+    // Pirelli compounds: soft is the fast tyre, as a warm cache is.
+    let (compound, color) = match hit {
+        Some(h) if h >= 0.8 => ("S", F1_RED),
+        Some(h) if h >= 0.5 => ("M", YELLOW),
+        _ => ("H", HARD_WHITE),
+    };
+    gauge_row(
+        frame,
+        tyres,
+        "TYRES",
+        hit.unwrap_or(0.0),
+        color,
+        vec![
+            Span::styled(
+                hit.map_or(" --% ".to_owned(), |h| format!("{:>3.0}% ", h * 100.0)),
+                Style::new().fg(color).bold(),
+            ),
+            Span::styled("cache hit ", Style::new().fg(DIM)),
+            Span::styled(format!("({compound})"), Style::new().fg(color).bold()),
+        ],
+    );
+}
+
+fn render_telemetry(frame: &mut Frame, area: Rect, view: &View, spark_height: u16) {
+    let t = view.telemetry;
+    let [head, spark, totals] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(spark_height),
+        Constraint::Length(2),
+    ])
+    .areas(area);
+
+    let minutes = usize::from(spark.width.max(1));
+    let series = t.output_per_minute(view.now, minutes);
+    let peak = series.iter().copied().max().unwrap_or(0);
+    section(
+        frame,
+        head,
+        "TELEMETRY",
+        format!("out tok/min · {minutes}m · peak {}", tokens(peak)),
+    );
+    if spark_height > 0 {
+        frame.render_widget(
+            Sparkline::default().data(&series).style(Style::new().fg(TRACE).bg(BG)),
+            spark,
+        );
+    }
+
+    let sum = t.totals();
+    let cells = Layout::horizontal([Constraint::Ratio(1, 5); 5]).split(totals);
+    let short = cells[0].width < 9;
+    let readouts = [
+        ("IN", "IN", sum.input),
+        ("OUT", "OUT", sum.output),
+        ("C.READ", "CR", sum.cache_read),
+        ("C.WRITE", "CW", sum.cache_write),
+        ("THINK", "THK", sum.thinking),
+    ];
+    for ((long_label, short_label, value), cell) in readouts.into_iter().zip(cells.iter()) {
+        let label = if short { short_label } else { long_label };
+        let lines = vec![
+            Line::from(Span::styled(format!(" {label}"), Style::new().fg(DIM))),
+            Line::from(Span::styled(format!(" {}", tokens(value)), Style::new().fg(TEXT).bold())),
+        ];
+        frame.render_widget(Paragraph::new(lines), *cell);
+    }
+}
+
+/// Sector colours for a tool's latest time: purple for its best, green for
+/// no slower than its average, yellow for slower.
+fn sector_color(stats: &ToolStats) -> Color {
+    match (stats.last_ms, stats.best_ms, stats.avg_ms()) {
+        (Some(last), Some(best), _) if last <= best => PURPLE,
+        (Some(last), _, Some(avg)) if last <= avg => GREEN,
+        _ => YELLOW,
+    }
+}
+
+fn render_tower(frame: &mut Frame, area: Rect, t: &Telemetry) {
+    let [head, table] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    let tools = t.tools_ranked();
+    let calls: u32 = tools.iter().map(|(_, s)| s.calls).sum();
+    section(frame, head, "TIMING TOWER", format!("{calls} calls"));
+
+    if tools.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled("  no tool calls yet", Style::new().fg(DIM))),
+            table,
+        );
+        return;
+    }
+
+    let wide = area.width >= 56;
+    let medium = area.width >= 46;
+    let mut header = vec!["P", "", "TOOL", "CALLS", "ERR"];
+    let mut widths = vec![
+        Constraint::Length(2),
+        Constraint::Length(1),
+        Constraint::Min(6),
+        Constraint::Length(5),
+        Constraint::Length(3),
+    ];
+    if medium {
+        header.push("LAST");
+        widths.push(Constraint::Length(6));
+    }
+    header.push("AVG");
+    widths.push(Constraint::Length(6));
+    if wide {
+        header.push("MAX");
+        widths.push(Constraint::Length(6));
+    }
+
+    let rows = tools.iter().take(TOWER_MAX_ROWS).enumerate().map(|(i, (name, stats))| {
+        let running = t.in_flight(name) > 0;
+        let mut cells = vec![
+            Cell::from(Span::styled(format!("{:>2}", i + 1), Style::new().fg(DIM))),
+            Cell::from(Span::styled(if running { "▶" } else { " " }, Style::new().fg(YELLOW))),
+            Cell::from(Span::styled(
+                tool_label(name).to_owned(),
+                Style::new().fg(if running { YELLOW } else { TEXT }).bold(),
+            )),
+            Cell::from(Line::from(stats.calls.to_string()).alignment(Alignment::Right)),
+            Cell::from(
+                Line::from(Span::styled(
+                    stats.errors.to_string(),
+                    Style::new().fg(if stats.errors > 0 { F1_RED } else { DIM }),
+                ))
+                .alignment(Alignment::Right),
+            ),
+        ];
+        if medium {
+            cells.push(time_cell(stats.last_ms, sector_color(stats)));
+        }
+        cells.push(time_cell(stats.avg_ms(), TEXT));
+        if wide {
+            cells.push(time_cell(stats.completed.gt(&0).then_some(stats.max_ms), DIM));
+        }
+        Row::new(cells)
+    });
+
+    let header = Row::new(header.into_iter().map(|h| {
+        Cell::from(Line::from(Span::styled(h, Style::new().fg(DIM))).alignment(
+            if matches!(h, "" | "TOOL") { Alignment::Left } else { Alignment::Right },
+        ))
+    }));
+    frame.render_widget(Table::new(rows, widths).header(header).column_spacing(1), table);
+}
+
+fn time_cell(ms: Option<i64>, color: Color) -> Cell<'static> {
+    let text = ms.map_or("-".to_owned(), lap_time);
+    Cell::from(Line::from(Span::styled(text, Style::new().fg(color))).alignment(Alignment::Right))
+}
+
+fn render_radio(frame: &mut Frame, area: Rect, view: &View) {
+    let t = view.telemetry;
+    let [head, table] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    section(frame, head, "TEAM RADIO", "tool calls, newest first".to_owned());
+
+    let show_time = area.width >= 50;
+    let visible: Vec<_> = t.radio().take(usize::from(table.height)).collect();
+    let tool_width = visible
+        .iter()
+        .map(|e| tool_label(&e.tool).chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(4, 16) as u16
+        + 1;
+    let rows = visible.into_iter().map(|entry| {
+        let (status, color) = match entry.status {
+            CallStatus::InFlight => ("RUN", YELLOW),
+            CallStatus::Ok => ("OK", GREEN),
+            CallStatus::Error => ("ERR", F1_RED),
+            CallStatus::Dnf => ("DNF", DIM),
+        };
+        let duration = match entry.status {
+            CallStatus::InFlight => Some((view.now - entry.ts).num_milliseconds().max(0)),
+            _ => entry.duration_ms,
+        };
+        let mut cells = Vec::new();
+        if show_time {
+            cells.push(Cell::from(Span::styled(
+                format!(" {}", entry.ts.with_timezone(&Local).format("%H:%M:%S")),
+                Style::new().fg(DIM),
+            )));
+        }
+        cells.extend([
+            Cell::from(Span::styled(format!(" {}", tool_label(&entry.tool)), Style::new().fg(TEXT).bold())),
+            Cell::from(Span::styled(entry.summary.clone(), Style::new().fg(DIM))),
+            Cell::from(Line::from(Span::styled(status, Style::new().fg(color).bold())).alignment(Alignment::Right)),
+            time_cell(duration, if entry.status == CallStatus::InFlight { YELLOW } else { TEXT }),
+        ]);
+        Row::new(cells)
+    });
+
+    let mut widths = Vec::new();
+    if show_time {
+        widths.push(Constraint::Length(9));
+    }
+    widths.extend([
+        Constraint::Length(tool_width),
+        Constraint::Min(4),
+        Constraint::Length(3),
+        Constraint::Length(7),
+    ]);
+    frame.render_widget(Table::new(rows, widths).column_spacing(1), table);
+}
+
+/// MCP tools carry a `mcp__server__tool` prefix too long for a pane.
+fn tool_label(name: &str) -> &str {
+    match name.strip_prefix("mcp__") {
+        Some(rest) => rest.rsplit("__").next().unwrap_or(rest),
+        None => name,
+    }
+}
+
+fn tokens(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..100_000 => format!("{:.1}k", n as f64 / 1e3),
+        100_000..1_000_000 => format!("{:.0}k", n as f64 / 1e3),
+        _ => format!("{:.2}M", n as f64 / 1e6),
+    }
+}
+
+fn lap_time(ms: i64) -> String {
+    let secs = ms as f64 / 1000.0;
+    match ms {
+        ..10_000 => format!("{secs:.2}s"),
+        10_000..60_000 => format!("{secs:.1}s"),
+        _ => format!("{}:{:04.1}", ms / 60_000, (ms % 60_000) as f64 / 1000.0),
+    }
+}
+
+fn race_clock(secs: i64) -> String {
+    let secs = secs.max(0);
+    format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transcript::parse_line;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn draw(view: &View, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| render(f, view)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn session() -> Telemetry {
+        let mut t = Telemetry::default();
+        for record in include_str!("../tests/fixtures/session.jsonl").lines().flat_map(parse_line) {
+            t.apply(record);
+        }
+        t
+    }
+
+    fn view<'a>(t: &'a Telemetry, session: Option<&'a Path>) -> View<'a> {
+        View {
+            telemetry: t,
+            cwd: Path::new("/repo"),
+            transcripts: Path::new("/home/me/.claude/projects/-repo"),
+            session,
+            error: None,
+            context_limit: 200_000,
+            now: "2026-01-01T10:03:30Z".parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn shows_every_section_in_a_split_pane() {
+        let t = session();
+        let screen = draw(&view(&t, Some(Path::new("/s.jsonl"))), 70, 40);
+        if std::env::var_os("PITWALL_PRINT").is_some() {
+            println!("{screen}");
+        }
+        for text in ["PITWALL", "LAP 2", "FUEL", "TYRES", "TELEMETRY", "TIMING TOWER", "TEAM RADIO", "Build release", "main.rs"] {
+            assert!(screen.contains(text), "missing {text:?} in\n{screen}");
+        }
+    }
+
+    #[test]
+    fn narrow_and_short_panes_still_draw() {
+        let t = session();
+        for (w, h) in [(40, 20), (30, 10), (12, 4), (1, 1)] {
+            let screen = draw(&view(&t, Some(Path::new("/s.jsonl"))), w, h);
+            if std::env::var_os("PITWALL_PRINT").is_some() {
+                println!("{w}x{h}\n{screen}\n");
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_session_says_what_it_waits_for() {
+        let t = Telemetry::default();
+        let screen = draw(&view(&t, None), 60, 20);
+        assert!(screen.contains("NO SIGNAL"), "{screen}");
+        assert!(screen.contains("/repo"), "{screen}");
+    }
+
+    #[test]
+    fn formats_read_like_timing_screens() {
+        assert_eq!(tokens(48), "48");
+        assert_eq!(tokens(13_824), "13.8k");
+        assert_eq!(tokens(123_951), "124k");
+        assert_eq!(tokens(1_868_517), "1.87M");
+        assert_eq!(lap_time(250), "0.25s");
+        assert_eq!(lap_time(10_758), "10.8s");
+        assert_eq!(lap_time(83_456), "1:23.5");
+        assert_eq!(race_clock(695), "00:11:35");
+        assert_eq!(tool_label("mcp__claude_ai_Microsoft_Learn__microsoft_docs_search"), "microsoft_docs_search");
+    }
+}
