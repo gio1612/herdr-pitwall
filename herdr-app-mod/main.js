@@ -18,9 +18,31 @@ const HARD = "#f0f0f0";
 // The crew's share of the telemetry.
 const PAPAYA = "#ff8700";
 
-const TOWER_ROWS = 10;
-const CREW_ROWS = 6;
-const STRATEGY_ROWS = 5;
+// The upper panel grows to this many rows of its tab, then scrolls. The lower
+// panel takes the height left, never less than LOWER_MIN: its header 22, a
+// column head 18, and six rows of 20.
+const CREW_ROWS = 5;
+const STRATEGY_ROWS = 6;
+const LOWER_MIN = 160;
+
+// The tab each panel shows until one is picked.
+const FIRST_TAB = { upper: "crew", lower: "radio" };
+
+// The picked tabs live in localStorage, which can throw (an unreadable or
+// full file); a pick that is lost costs one click.
+function recall(panel) {
+  try {
+    return localStorage.getItem(`tab.${panel}`);
+  } catch {
+    return null;
+  }
+}
+
+function remember(panel, key) {
+  try {
+    localStorage.setItem(`tab.${panel}`, key);
+  } catch {}
+}
 
 // The feed is one of:
 //   { kind: "wait" }             before pitwall first answers
@@ -161,7 +183,13 @@ export default class Pitwall extends View {
     const tab = panes().filter((p) => p.tab === f?.tab && p.terminal && p.cwd);
     const terminal = tab.find((p) => p.program?.agent) ?? tab[0];
     const space = spaces().find((s) => s.id === f?.space);
-    this.dir = props()?.cwd || f?.cwd || terminal?.cwd || space?.folder || home();
+    const p = props();
+    this.dir = p?.cwd || f?.cwd || terminal?.cwd || space?.folder || home();
+    // An `upper` or `lower` prop sets the tab shown first, over the last pick.
+    this.picked = {
+      upper: p?.upper || recall("upper") || FIRST_TAB.upper,
+      lower: p?.lower || recall("lower") || FIRST_TAB.lower,
+    };
     this.feed = { kind: "wait" };
     this.seen = null;
     this.busy = false;
@@ -216,32 +244,52 @@ export default class Pitwall extends View {
       .child(this.header(t, num, width));
     if (this.feed.kind !== "live") return root.child(this.noSignal(t, num));
     const d = this.feed.data;
-    // Height budget: header 75, gauges 53, telemetry 132 with its chart or 64
-    // without, tower chrome 46, and four radio rows under their header 102.
-    // A crew adds 36 to telemetry for its output split, and its own section:
-    // chrome 46 and 34 a row. Skills add chrome 46, 20 a row, and 18 for a
-    // line that counts the rest.
-    // The tool tower is a core view: when room runs short, the crew and then
-    // the strategy list give up rows (down to 2 each) before the tower drops
-    // below 3. Cut lists show "+n earlier/more" lines, 18 each.
-    const chart = height >= 520;
-    let crewRows = Math.min(CREW_ROWS, d.crew.length);
-    let strategyRows = Math.min(STRATEGY_ROWS, d.skills.length);
-    const crewPx = (rows) => (rows > 0 ? 36 + 46 + rows * 34 + (d.crew.length > rows ? 18 : 0) : 0);
-    const strategyPx = (rows) => (rows > 0 ? 46 + rows * 20 + (d.skills.length > rows ? 18 : 0) : 0);
-    const towerFits = () => Math.floor((height - 75 - 53 - (chart ? 132 : 64) - crewPx(crewRows) - strategyPx(strategyRows) - 46 - 102) / 20);
-    while (towerFits() < 3 && (crewRows > 2 || strategyRows > 2)) {
-      if (crewRows > 2) crewRows -= 1;
-      else strategyRows -= 1;
-    }
-    const towerRows = Math.min(TOWER_ROWS, towerFits());
+    // A tab shows when it has rows; TEAM RADIO always does.
+    const upper = [d.crew.length > 0 && this.crew(t, num, d, width), d.skills.length > 0 && this.strategy(t, num, d, width)].filter(Boolean);
+    const lower = [d.tools.length > 0 && this.tower(t, num, d, width), this.radio(t, num, d, width)].filter(Boolean);
     return root
       .child(this.gauges(t, num, d, width))
-      .child(this.telemetry(t, num, d, width, chart))
-      .when(crewRows > 0, (el) => el.child(this.crew(t, num, d, width, crewRows)))
-      .when(strategyRows > 0, (el) => el.child(this.strategy(t, num, d, width, strategyRows)))
-      .when(towerRows >= 3, (el) => el.child(this.tower(t, num, d, width, towerRows)))
-      .child(this.radio(t, num, d, width));
+      .child(this.telemetry(t, num, d, width, height >= 520))
+      .when(upper.length > 0, (el) => el.child(this.panel(t, num, "upper", upper, width)))
+      .child(this.panel(t, num, "lower", lower, width));
+  }
+
+  choose(panel, key, cx) {
+    this.picked[panel] = key;
+    remember(panel, key);
+    cx.notify();
+  }
+
+  // A panel shows one tab: the picked one when it has rows, else the first.
+  // The upper panel takes the rows of its tab up to the tab's cap, and gives
+  // them up when the pane is short; the lower one takes the rest. Rows past
+  // the panel's height scroll.
+  panel(t, num, side, tabs, width) {
+    const shown = tabs.find((tab) => tab.key === this.picked[side]) ?? tabs[0];
+    const many = tabs.length > 1;
+    // Narrow, the counts go so both titles keep their room.
+    const heads = tabs.map((tab) => ({
+      key: tab.key,
+      title: tab.title,
+      count: many && width >= 280 ? tab.count : null,
+      on: tab === shown,
+      pick: many && tab !== shown ? (_e, cx) => this.choose(side, tab.key, cx) : null,
+    }));
+    const { head, rows } = shown.body();
+    const list = rows.length > 0
+      ? v_flex().id(`list-${shown.key}`).flex_1().min_h(0).overflow_y_scrollbar().when(!head, (el) => el.pt(2)).children(rows)
+      : div().px(10).py(6).text_color(t.dim).child(shown.empty);
+    const body = v_flex()
+      .child(this.section(t, num, heads, shown.note))
+      .when(Boolean(head), (el) => el.child(head))
+      .child(list);
+    if (side === "lower") return body.flex_1().min_h(LOWER_MIN);
+    const fixed = 22 + (head ? 18 : 0) + 6;
+    return body
+      .h(fixed + Math.min(rows.length, shown.cap) * shown.rowH)
+      .flex_shrink(1)
+      .min_h(fixed + Math.min(rows.length, 2) * shown.rowH)
+      .child(div().flex_none().h(6));
   }
 
   header(t, num, width) {
@@ -310,16 +358,32 @@ export default class Pitwall extends View {
         .child(num(div().mt(6).px(8).py(6).rounded(4).bg(RED + "1f").text_size(11).text_color(RED)).child(this.feed.message)));
   }
 
-  section(t, title, note) {
+  // A section's header: its titles, [{key, title, count, on, pick}], then the
+  // note of the shown one on the right. With more than one title they are
+  // tabs: the shown one bright beside the red bar, the others dim and picked
+  // with a click.
+  section(t, num, heads, note) {
     return h_flex()
       .flex_none()
       .h(22)
       .pr(10)
-      .gap(7)
       .items_center()
       .bg(t.foreground + "0f")
-      .child(div().flex_none().w(3).h_full().bg(RED))
-      .child(div().flex_none().text_size(11).font_bold().italic().child(title))
+      .children(heads.map((head) => h_flex()
+        .id(`tab-${head.key}`)
+        .min_w(0)
+        .h_full()
+        .pr(10)
+        .gap(7)
+        .items_center()
+        .text_color(head.on ? t.foreground : t.dim)
+        .child(div().flex_none().w(3).h_full().when(head.on, (el) => el.bg(RED)))
+        .child(div().min_w(0).truncate().text_size(11).font_bold().italic().child(head.title))
+        .when(head.count != null, (el) => el.child(num(div().flex_none().text_size(10.5)).child(String(head.count))))
+        .when(Boolean(head.pick), (el) => el
+          .cursor_pointer()
+          .hover((s) => s.bg(t.foreground + "0f").text_color(t.muted))
+          .on_click(head.pick))))
       .child(div().flex_1().min_w(0).truncate().text_right().text_size(10.5).text_color(t.dim).child(note));
   }
 
@@ -402,7 +466,7 @@ export default class Pitwall extends View {
       .child(div().size(7).rounded(1).bg(color)).child(div().child(label));
     return v_flex()
       .flex_none()
-      .child(this.section(t, "TELEMETRY", `out tok/min · ${minutes}m · peak ${tokens(peak)}`))
+      .child(this.section(t, num, [{ key: "telemetry", title: "TELEMETRY", on: true }], `out tok/min · ${minutes}m · peak ${tokens(peak)}`))
       .when(chart, (el) => el
         .child(h_flex().px(10).pt(8).h(H + 8).items_end().gap(1).children(car.map((v, i) => {
           const latest = i === car.length - 1;
@@ -418,16 +482,31 @@ export default class Pitwall extends View {
         .when(hasCrew, (el) => el.child(div().h(1).my(2).bg(t.border)).child(split)));
   }
 
-  crew(t, num, d, width, maxRows) {
+  // Each list below is a tab: {key, title, count, note, rowH, cap, empty, body},
+  // and body() builds its column head (or null) and its rows.
+
+  crew(t, num, d, width) {
+    const running = d.crew.filter((c) => c.state === "running").length;
+    const n = d.crew.length;
+    return {
+      key: "crew",
+      title: "PIT CREW",
+      count: n,
+      note: `${n} ${n === 1 ? "agent" : "agents"} · ${running} running`,
+      rowH: 34,
+      cap: CREW_ROWS,
+      body: () => this.crewRows(t, num, d, width),
+    };
+  }
+
+  crewRows(t, num, d, width) {
     // Columns go as the pane narrows, calls first, then cache reads, then the
     // clock, so the agent keeps about 110 units.
     const showCalls = width >= 380;
     const showRead = width >= 340;
     const showTime = width >= 290;
-    const running = d.crew.filter((c) => c.state === "running").length;
-    const n = d.crew.length;
     const cell = (w, el) => el.flex_none().w(w).text_right().whitespace_nowrap();
-    const head = h_flex().h(18).px(10).gap(6).items_center().text_size(9.5).text_color(t.dim)
+    const head = h_flex().flex_none().h(18).px(10).gap(6).items_center().text_size(9.5).text_color(t.dim)
       .child(div().flex_none().w(8))
       .child(div().flex_1().min_w(0).truncate().child("AGENT"))
       .child(cell(44, div()).child("OUT"))
@@ -435,9 +514,8 @@ export default class Pitwall extends View {
       .when(showCalls, (el) => el.child(cell(36, div()).child("CALLS")))
       .child(cell(26, div()).child("ERR"))
       .when(showTime, (el) => el.child(cell(54, div()).child("TIME")));
-    // The members that started last.
-    const shown = d.crew.slice(-maxRows);
-    const rows = shown.map((c, i) => {
+    // Newest first: the list opens at its top, where the running members are.
+    const rows = d.crew.slice().reverse().map((c, i) => {
       const live = c.state === "running";
       // Running pulses green; done is a dim dot; parked, unfinished but idle, a dim ring.
       const light = div().flex_none().size(8).rounded(4)
@@ -445,7 +523,7 @@ export default class Pitwall extends View {
         .when(c.state === "done", (el) => el.bg(t.dim).opacity(0.6))
         .when(c.state === "parked", (el) => el.border(1).border_color(t.dim));
       const tools = c.top_tools.map((tool) => `${toolLabel(tool.name)} ${tool.calls}`).join(" · ");
-      return h_flex().id(`crew-${c.id}`).h(34).px(10).gap(6).items_center()
+      return h_flex().id(`crew-${c.id}`).flex_none().h(34).px(10).gap(6).items_center()
         .tooltip(crewTip(c))
         .when(i % 2 === 1, (el) => el.bg(t.foreground + "08"))
         .child(light)
@@ -458,17 +536,25 @@ export default class Pitwall extends View {
         .child(num(cell(26, div())).text_color(c.errors > 0 ? RED : t.dim).when(c.errors > 0, (el) => el.font_bold()).child(String(c.errors)))
         .when(showTime, (el) => el.child(num(cell(54, div())).text_size(11.5).text_color(live ? YELLOW : t.dim).child(raceClock(c.clock_seconds))));
     });
-    const hidden = n - shown.length;
-    return v_flex()
-      .flex_none()
-      .child(this.section(t, "PIT CREW", `${n} ${n === 1 ? "agent" : "agents"} · ${running} running`))
-      .child(head)
-      .when(hidden > 0, (el) => el.child(div().px(10).h(18).text_size(10.5).text_color(t.dim).child(`+${hidden} earlier`)))
-      .children(rows)
-      .child(div().h(6));
+    return { head, rows };
   }
 
-  strategy(t, num, d, width, maxRows) {
+  strategy(t, num, d, width) {
+    const grand = d.grand_totals.output;
+    const credited = d.skills.reduce((n, s) => n + s.output, 0);
+    const n = d.skills.length;
+    return {
+      key: "strategy",
+      title: "STRATEGY",
+      count: n,
+      note: `${n} ${n === 1 ? "skill" : "skills"} · ${grand > 0 ? percent(credited / grand) : "-"} of output`,
+      rowH: 20,
+      cap: STRATEGY_ROWS,
+      body: () => this.strategyRows(t, num, d, width),
+    };
+  }
+
+  strategyRows(t, num, d, width) {
     // Columns go as the pane narrows: how each skill started, the share bar,
     // the requests, then the share, so the skill keeps about 100 units.
     // Below 480, STARTED names only the kinds that started the skill.
@@ -478,24 +564,21 @@ export default class Pitwall extends View {
     const showReq = width >= 250;
     const showShare = width >= 210;
     const grand = d.grand_totals.output;
-    const credited = d.skills.reduce((n, s) => n + s.output, 0);
-    const n = d.skills.length;
-    const shown = d.skills.slice(0, maxRows);
     // About 6.6 units a character at this size, as "typed 1 · model 0" fit 112.
-    const startedW = Math.ceil(6.6 * Math.max(7, ...shown.map((s) => startedText(s, everyKind).length)));
+    const startedW = Math.ceil(6.6 * Math.max(7, ...d.skills.map((s) => startedText(s, everyKind).length)));
     const cell = (w, el) => el.flex_none().w(w).text_right().whitespace_nowrap();
-    const head = h_flex().h(18).px(10).gap(6).items_center().text_size(9.5).text_color(t.dim)
+    const head = h_flex().flex_none().h(18).px(10).gap(6).items_center().text_size(9.5).text_color(t.dim)
       .child(div().flex_1().min_w(0).truncate().child("SKILL"))
       .when(showStarted, (el) => el.child(div().flex_none().w(startedW).child("STARTED")))
       .when(showReq, (el) => el.child(cell(30, div()).child("REQ")))
       .child(cell(44, div()).child("OUT"))
       .when(showShare, (el) => el.child(cell(showBar ? 84 : 34, div()).child(showBar ? "SHARE" : "%")));
-    const rows = shown.map((s, i) => {
+    const rows = d.skills.map((s, i) => {
       const running = s.name === d.active_skill;
       const [skill, plugin] = skillLabel(s.name);
       const share = grand > 0 ? s.output / grand : 0;
       const crewShare = grand > 0 ? s.crew_output / grand : 0;
-      return h_flex().id(`skill-${s.name}`).h(20).px(10).gap(6).items_center()
+      return h_flex().id(`skill-${s.name}`).flex_none().h(20).px(10).gap(6).items_center()
         .tooltip(skillTip(s))
         .when(i % 2 === 1, (el) => el.bg(t.foreground + "08"))
         // The plugin tag takes only the room the name leaves, so it goes first.
@@ -517,24 +600,28 @@ export default class Pitwall extends View {
             .child(num(cell(32, div())).text_size(11).child(percent(share)))
           : num(cell(34, div())).text_size(11).child(percent(share))));
     });
-    const hidden = n - shown.length;
-    return v_flex()
-      .flex_none()
-      .child(this.section(t, "STRATEGY", `${n} ${n === 1 ? "skill" : "skills"} · ${grand > 0 ? percent(credited / grand) : "-"} of output`))
-      .child(head)
-      .children(rows)
-      .when(hidden > 0, (el) => el.child(div().px(10).h(18).text_size(10.5).text_color(t.dim).child(`+${hidden} more`)))
-      .child(div().h(6));
+    return { head, rows };
   }
 
-  tower(t, num, d, width, maxRows) {
+  tower(t, num, d, width) {
+    const calls = d.tools.reduce((n, tool) => n + tool.calls, 0);
+    return {
+      key: "tower",
+      title: "TIMING TOWER",
+      count: d.tools.length,
+      note: `${calls} calls · ${d.tools.length} tools`,
+      rowH: 20,
+      body: () => this.towerRows(t, num, d, width),
+    };
+  }
+
+  towerRows(t, num, d, width) {
     // Columns go as the pane narrows: MAX, LAST, then AVG and the position.
     const showMax = width >= 370;
     const showLast = width >= 310;
     const showAvg = width >= 250;
-    const calls = d.tools.reduce((n, tool) => n + tool.calls, 0);
     const cell = (w, el) => el.flex_none().w(w).text_right().whitespace_nowrap();
-    const head = h_flex().h(18).px(10).gap(6).items_center().text_size(9.5).text_color(t.dim)
+    const head = h_flex().flex_none().h(18).px(10).gap(6).items_center().text_size(9.5).text_color(t.dim)
       .when(showAvg, (el) => el.child(cell(16, div()).child("P")))
       .child(div().flex_1().min_w(0).truncate().child("TOOL"))
       .child(cell(38, div()).child("CALLS"))
@@ -542,10 +629,9 @@ export default class Pitwall extends View {
       .when(showLast, (el) => el.child(cell(50, div()).child("LAST")))
       .when(showAvg, (el) => el.child(cell(50, div()).child("AVG")))
       .when(showMax, (el) => el.child(cell(50, div()).child("MAX")));
-    const shown = d.tools.slice(0, maxRows);
-    const rows = shown.map((tool, i) => {
+    const rows = d.tools.map((tool, i) => {
       const running = tool.in_flight > 0;
-      return h_flex().h(20).px(10).gap(6).items_center()
+      return h_flex().flex_none().h(20).px(10).gap(6).items_center()
         .when(i % 2 === 1, (el) => el.bg(t.foreground + "08"))
         .when(showAvg, (el) => el.child(num(cell(16, div()).text_size(11).text_color(t.dim)).child(String(i + 1))))
         .child(h_flex().flex_1().min_w(0).gap(4).items_center()
@@ -557,17 +643,22 @@ export default class Pitwall extends View {
         .when(showAvg, (el) => el.child(num(cell(50, div())).child(lapTime(tool.avg_ms))))
         .when(showMax, (el) => el.child(num(cell(50, div())).text_color(t.muted).child(lapTime(tool.max_ms))));
     });
-    const hidden = d.tools.length - shown.length;
-    return v_flex()
-      .flex_none()
-      .child(this.section(t, "TIMING TOWER", `${calls} calls · ${d.tools.length} tools`))
-      .when(d.tools.length === 0, (el) => el.child(div().px(10).py(6).text_color(t.dim).child("No tool calls yet")))
-      .when(d.tools.length > 0, (el) => el.child(head).children(rows))
-      .when(hidden > 0, (el) => el.child(div().px(10).h(18).text_size(10.5).text_color(t.dim).child(`+${hidden} more`)))
-      .child(div().h(6));
+    return { head, rows };
   }
 
   radio(t, num, d, width) {
+    return {
+      key: "radio",
+      title: "TEAM RADIO",
+      count: null,
+      note: "tool calls · newest first",
+      rowH: 20,
+      empty: "Radio silence",
+      body: () => this.radioRows(t, num, d, width),
+    };
+  }
+
+  radioRows(t, num, d, width) {
     // The time goes first as the pane narrows, then the duration.
     const showTime = width >= 330;
     const showDuration = width >= 250;
@@ -577,7 +668,7 @@ export default class Pitwall extends View {
     const rows = d.radio.map((call, i) => {
       const status = RADIO[call.status] ?? RADIO.dnf;
       const running = call.status === "in_flight";
-      return h_flex().h(20).px(10).gap(6).items_center()
+      return h_flex().flex_none().h(20).px(10).gap(6).items_center()
         .when(i % 2 === 1, (el) => el.bg(t.foreground + "08"))
         .when(showTime, (el) => el.child(num(div().flex_none().w(56).text_size(11).text_color(t.dim)).child(call.ts.slice(11, 19))))
         .child(div().flex_none().w(toolWidth).truncate().font_semibold().child(toolLabel(call.tool)))
@@ -585,11 +676,6 @@ export default class Pitwall extends View {
         .child(div().flex_none().w(28).text_right().text_size(10.5).font_bold().text_color(status.color ?? t.dim).child(status.label))
         .when(showDuration, (el) => el.child(num(div().flex_none().w(50).text_right().whitespace_nowrap().text_size(11.5)).text_color(running ? YELLOW : t.foreground).child(lapTime(call.duration_ms))));
     });
-    return v_flex()
-      .flex_1()
-      .min_h(0)
-      .child(this.section(t, "TEAM RADIO", "tool calls · newest first"))
-      .when(rows.length === 0, (el) => el.child(div().px(10).py(6).text_color(t.dim).child("Radio silence")))
-      .child(v_flex().id("radio").flex_1().min_h(0).pt(2).overflow_y_scrollbar().children(rows));
+    return { head: null, rows };
   }
 }
