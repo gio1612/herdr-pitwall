@@ -108,7 +108,10 @@ fn render_header(frame: &mut Frame, area: Rect, view: &View) {
     let blink = view.now.timestamp() % 2 == 0;
     let (light, label) = match state {
         _ if view.session.is_none() => (DIM, "NO SIGNAL".to_owned()),
-        CarState::Idle => (DIM, "IDLE".to_owned()),
+        CarState::Idle => match t.last_ts().map(|last| (view.now - last).num_minutes()) {
+            Some(m) if m >= 15 => (DIM, format!("PARKED · {} ago", since(m))),
+            _ => (DIM, "IDLE".to_owned()),
+        },
         CarState::Thinking => (GREEN, "THINKING".to_owned()),
         CarState::ToolRunning(tool) => (YELLOW, format!("TOOL {}", tool_label(tool))),
     };
@@ -150,6 +153,14 @@ fn render_header(frame: &mut Frame, area: Rect, view: &View) {
         )),
         Keep::Right,
     );
+}
+
+fn since(minutes: i64) -> String {
+    match minutes {
+        m if m < 60 => format!("{m}m"),
+        m if m < 48 * 60 => format!("{}h", m / 60),
+        m => format!("{}d", m / (24 * 60)),
+    }
 }
 
 fn render_no_signal(frame: &mut Frame, area: Rect, view: &View) {
@@ -241,25 +252,26 @@ fn render_gauges(frame: &mut Frame, area: Rect, view: &View) {
     );
 
     let hit = t.cache_hit_rate();
-    // Pirelli compounds: soft is the fast tyre, as a warm cache is.
-    let (compound, color) = match hit {
-        Some(h) if h >= 0.8 => ("S", F1_RED),
-        Some(h) if h >= 0.5 => ("M", YELLOW),
-        _ => ("H", HARD_WHITE),
+    // Bar colour is health (a warm cache is good, so green); only the Pirelli
+    // compound tag keeps its tyre colour, soft being the fast tyre as a warm cache is.
+    let (compound, compound_color, health) = match hit {
+        Some(h) if h >= 0.8 => ("S", F1_RED, GREEN),
+        Some(h) if h >= 0.5 => ("M", YELLOW, YELLOW),
+        _ => ("H", HARD_WHITE, F1_RED),
     };
     gauge_row(
         frame,
         tyres,
         "TYRES",
         hit.unwrap_or(0.0),
-        color,
+        health,
         vec![
             Span::styled(
                 hit.map_or(" --% ".to_owned(), |h| format!("{:>3.0}% ", h * 100.0)),
-                Style::new().fg(color).bold(),
+                Style::new().fg(health).bold(),
             ),
             Span::styled("cache hit ", Style::new().fg(DIM)),
-            Span::styled(format!("({compound})"), Style::new().fg(color).bold()),
+            Span::styled(format!("({compound})"), Style::new().fg(compound_color).bold()),
         ],
     );
 }

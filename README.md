@@ -37,7 +37,7 @@ Pitwall needs `cargo` to build.
 
 	```toml
 	[[keys.command]]
-	key = "prefix+i"
+	key = "prefix+t"
 	type = "plugin_action"
 	command = "pitwall.open"
 	description = "open pitwall"
