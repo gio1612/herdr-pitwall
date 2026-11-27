@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::transcript::{Record, Ts, Usage};
+use crate::transcript::{CrewMeta, Poll, Record, Ts, Usage};
 
 pub const RADIO_LEN: usize = 50;
 
@@ -263,14 +263,141 @@ impl Telemetry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrewState {
+    Running,
+    Done,
+    /// Unfinished and idle for at least `PARKED_AFTER_MINUTES`.
+    Parked,
+}
+
+impl CrewState {
+    pub fn name(self) -> &'static str {
+        match self {
+            CrewState::Running => "running",
+            CrewState::Done => "done",
+            CrewState::Parked => "parked",
+        }
+    }
+}
+
+/// One subagent: what Claude Code says about it and the telemetry of its
+/// transcript.
+pub struct CrewMember {
+    pub id: String,
+    pub meta: CrewMeta,
+    pub telemetry: Telemetry,
+}
+
+impl CrewMember {
+    /// The car's rules, except that a finished subagent is done: its
+    /// transcript can end on a tool result, which leaves its turn open.
+    pub fn state(&self, now: Ts) -> CrewState {
+        if self.meta.finished {
+            return CrewState::Done;
+        }
+        match self.telemetry.car_state(now) {
+            CarState::Thinking | CarState::ToolRunning(_) => CrewState::Running,
+            CarState::Idle => CrewState::Done,
+            CarState::Parked { .. } => CrewState::Parked,
+        }
+    }
+
+    /// A finished subagent's clock stops at its last record.
+    pub fn clock_seconds(&self, now: Ts) -> i64 {
+        let now = match self.telemetry.last_ts() {
+            Some(last) if self.meta.finished => last,
+            _ => now,
+        };
+        self.telemetry.clock_seconds(now)
+    }
+
+    /// The model the subagent was asked for, else the one its transcript names.
+    pub fn model(&self) -> Option<&str> {
+        self.meta.model.as_deref().or(self.telemetry.model())
+    }
+}
+
+/// A session: its own transcript (the car) and its subagents (the crew).
+#[derive(Default)]
+pub struct Team {
+    pub car: Telemetry,
+    /// In order of first activity.
+    crew: Vec<CrewMember>,
+}
+
+impl Team {
+    pub fn apply(&mut self, poll: Poll) {
+        if poll.restarted {
+            *self = Team::default();
+        }
+        for record in poll.records {
+            self.car.apply(record);
+        }
+        for update in poll.crew {
+            let i = match self.crew.iter().position(|m| m.id == update.id) {
+                Some(i) => i,
+                None => {
+                    self.crew.push(CrewMember {
+                        id: update.id,
+                        meta: CrewMeta::default(),
+                        telemetry: Telemetry::default(),
+                    });
+                    self.crew.len() - 1
+                }
+            };
+            let member = &mut self.crew[i];
+            if update.restarted {
+                member.telemetry = Telemetry::default();
+            }
+            member.meta = update.meta;
+            for record in update.records {
+                member.telemetry.apply(record);
+            }
+        }
+        // A subagent with no records yet goes last.
+        self.crew.sort_by(|a, b| {
+            let start = |m: &CrewMember| (m.telemetry.first_ts().is_none(), m.telemetry.first_ts());
+            start(a).cmp(&start(b)).then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    pub fn crew(&self) -> &[CrewMember] {
+        &self.crew
+    }
+
+    pub fn crew_totals(&self) -> Usage {
+        self.crew
+            .iter()
+            .fold(Usage::default(), |sum, m| sum.add(m.telemetry.totals()))
+    }
+
+    /// Car and crew together.
+    pub fn grand_totals(&self) -> Usage {
+        self.car.totals().add(self.crew_totals())
+    }
+
+    /// The crew's output tokens per minute, as `Telemetry::output_per_minute`.
+    pub fn crew_output_per_minute(&self, end: Ts, minutes: usize) -> Vec<u64> {
+        let mut sum = vec![0; minutes];
+        for m in &self.crew {
+            for (total, out) in sum.iter_mut().zip(m.telemetry.output_per_minute(end, minutes)) {
+                *total += out;
+            }
+        }
+        sum
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transcript::parse_line;
+    use crate::transcript::{Source, Tail, parse_line};
+    use std::path::Path;
 
     fn fold(jsonl: &str) -> Telemetry {
         let mut t = Telemetry::default();
-        for record in jsonl.lines().flat_map(parse_line) {
+        for record in jsonl.lines().flat_map(|line| parse_line(line, Source::Session)) {
             t.apply(record);
         }
         t
@@ -367,7 +494,7 @@ mod tests {
             CarState::Idle,
         ];
         for (line, state) in lines.iter().zip(expected) {
-            for record in parse_line(line) {
+            for record in parse_line(line, Source::Session) {
                 t.apply(record);
             }
             assert_eq!(t.car_state(now), state, "after {line}");
@@ -395,7 +522,7 @@ mod tests {
         // The fixture ends on a prompt at 10:03:00, so the turn is running.
         assert_eq!(t.clock_seconds(now), 240);
         let end = r#"{"type":"assistant","timestamp":"2026-01-01T10:03:10Z","requestId":"r9","message":{"stop_reason":"end_turn","usage":{},"content":[]}}"#;
-        for record in parse_line(end) {
+        for record in parse_line(end, Source::Session) {
             t.apply(record);
         }
         assert_eq!(t.clock_seconds(now), 190);
@@ -420,5 +547,79 @@ mod tests {
         let end: Ts = "2026-01-01T10:03:59Z".parse().unwrap();
         // req_1 at 10:00 (300 out), req_2 at 10:02 (50 out).
         assert_eq!(t.output_per_minute(end, 5), [0, 300, 0, 50, 0]);
+    }
+
+    /// The fixture session s1 with subagents c3, a1 and b2 under s1/subagents.
+    fn crew_fixture() -> Team {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/crew");
+        let mut team = Team::default();
+        team.apply(Tail::new(dir).poll().unwrap());
+        team
+    }
+
+    fn at(time: &str) -> Ts {
+        format!("2026-01-01T{time}Z").parse().unwrap()
+    }
+
+    #[test]
+    fn each_subagent_folds_on_its_own_in_order_of_first_activity() {
+        let team = crew_fixture();
+        let ids: Vec<_> = team.crew().iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["c3", "a1", "b2"]);
+
+        let a1 = &team.crew()[1].telemetry;
+        // req_a1 and req_a2 are each written as two lines.
+        assert_eq!(a1.request_count(), 3);
+        assert_eq!(
+            a1.totals(),
+            Usage { input: 19, output: 400, cache_read: 16_900, cache_write: 1_300, thinking: 0 }
+        );
+    }
+
+    #[test]
+    fn crew_and_grand_totals_add_up_car_and_crew() {
+        let team = crew_fixture();
+        // The sidechain request in the session transcript is not the car's.
+        assert_eq!(
+            team.car.totals(),
+            Usage { input: 5, output: 100, cache_read: 4_100, cache_write: 150, thinking: 0 }
+        );
+        assert_eq!(
+            team.crew_totals(),
+            Usage { input: 28, output: 445, cache_read: 17_900, cache_write: 2_200, thinking: 0 }
+        );
+        assert_eq!(
+            team.grand_totals(),
+            Usage { input: 33, output: 545, cache_read: 22_000, cache_write: 2_350, thinking: 0 }
+        );
+        // 10:00 has a1's 200 and 120 and c3's 15; 10:01 has a1's 80 and b2's 30.
+        assert_eq!(team.crew_output_per_minute(at("10:03:30"), 5), [0, 335, 110, 0, 0]);
+    }
+
+    #[test]
+    fn a_finished_subagent_is_done_and_the_rest_follow_the_car() {
+        let team = crew_fixture();
+        let states = |now| team.crew().iter().map(|m| m.state(now)).collect::<Vec<_>>();
+        let clocks = |now| team.crew().iter().map(|m| m.clock_seconds(now)).collect::<Vec<_>>();
+        // c3 ended its turn. a1 ends on a tool result, but its meta says it
+        // finished. b2 waits on a Grep.
+        assert_eq!(states(at("10:03:30")), [CrewState::Done, CrewState::Done, CrewState::Running]);
+        assert_eq!(clocks(at("10:03:30")), [3, 100, 150]);
+        assert_eq!(states(at("10:20:00")), [CrewState::Parked, CrewState::Done, CrewState::Running]);
+
+        let models: Vec<_> = team.crew().iter().map(CrewMember::model).collect();
+        assert_eq!(models, [Some("claude-opus-5-5"), Some("opus"), Some("claude-haiku-4-5")]);
+    }
+
+    #[test]
+    fn a_new_session_clears_car_and_crew() {
+        let mut team = crew_fixture();
+        team.apply(Poll {
+            restarted: true,
+            records: Vec::new(),
+            crew: Vec::new(),
+        });
+        assert!(team.crew().is_empty());
+        assert_eq!(team.grand_totals(), Usage::default());
     }
 }

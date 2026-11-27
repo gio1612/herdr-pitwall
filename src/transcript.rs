@@ -1,6 +1,8 @@
 //! The boundary with Claude Code's transcript files. Everything that knows the
-//! JSONL format lives here; the rest of pitwall sees only `Record`s.
+//! JSONL format and the folder layout lives here; the rest of pitwall sees
+//! only `Record`s and `CrewMeta`.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -78,13 +80,22 @@ impl Record {
     }
 }
 
-/// Parses one transcript line. Lines of other types, subagent (sidechain)
-/// lines and malformed lines yield nothing.
-pub fn parse_line(line: &str) -> Vec<Record> {
+/// The transcript a line comes from. Every line of a subagent's own transcript
+/// is a sidechain line. A session transcript can hold sidechain lines too,
+/// which older Claude Code versions wrote for subagents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Session,
+    Subagent,
+}
+
+/// Parses one transcript line. Lines of other types, malformed lines and
+/// sidechain lines in a session transcript yield nothing.
+pub fn parse_line(line: &str, source: Source) -> Vec<Record> {
     let Ok(v) = serde_json::from_str::<Value>(line) else {
         return Vec::new();
     };
-    if v["isSidechain"].as_bool() == Some(true) {
+    if source == Source::Session && v["isSidechain"].as_bool() == Some(true) {
         return Vec::new();
     }
     match v["type"].as_str() {
@@ -279,17 +290,119 @@ fn newest_transcript(dir: &Path) -> io::Result<Option<PathBuf>> {
     Ok(newest.map(|(_, path)| path))
 }
 
+/// What Claude Code records about a subagent in `agent-<id>.meta.json`. The
+/// file can be missing, and older versions write fewer fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CrewMeta {
+    pub agent_type: Option<String>,
+    pub description: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Claude Code wrote the subagent's result. Missing means not yet.
+    pub finished: bool,
+}
+
+fn read_meta(path: &Path) -> CrewMeta {
+    let Some(v) = fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    else {
+        return CrewMeta::default();
+    };
+    let text = |key: &str| v[key].as_str().map(str::to_owned);
+    CrewMeta {
+        agent_type: text("agentType"),
+        description: text("description"),
+        model: text("model"),
+        effort: text("effort"),
+        finished: v["finished"].as_bool().unwrap_or(false),
+    }
+}
+
+/// The subagent transcripts of a session, `<session>/subagents/agent-<id>.jsonl`,
+/// as (id, path) in id order.
+fn crew_transcripts(subagents: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+    let entries = match fs::read_dir(subagents) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut crew = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        let id = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("agent-")?.strip_suffix(".jsonl"));
+        if let Some(id) = id {
+            crew.push((id.to_owned(), path.clone()));
+        }
+    }
+    crew.sort();
+    Ok(crew)
+}
+
+/// Reads one transcript incrementally by byte offset.
+struct FileTail {
+    path: PathBuf,
+    offset: u64,
+}
+
+impl FileTail {
+    fn new(path: PathBuf) -> Self {
+        FileTail { path, offset: 0 }
+    }
+
+    /// The lines completed since the last read, parsed. True when the file
+    /// shrank, so the records start over from its first line.
+    fn read(&mut self, source: Source) -> io::Result<(bool, Vec<Record>)> {
+        let mut file = File::open(&self.path)?;
+        let len = file.metadata()?.len();
+        let shrank = len < self.offset;
+        if shrank {
+            self.offset = 0;
+        }
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut buf = Vec::new();
+        file.take(len - self.offset).read_to_end(&mut buf)?;
+
+        // A last line without its newline is still being written: leave it
+        // for the next read.
+        let complete = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        self.offset += complete as u64;
+        let records = buf[..complete]
+            .split(|&b| b == b'\n')
+            .filter_map(|line| std::str::from_utf8(line).ok())
+            .flat_map(|line| parse_line(line, source))
+            .collect();
+        Ok((shrank, records))
+    }
+}
+
 /// Follows the live session in a project folder: the newest transcript by
-/// modification time, read incrementally by byte offset.
+/// modification time and the transcripts of its subagents, each read
+/// incrementally.
 pub struct Tail {
     dir: PathBuf,
-    session: Option<PathBuf>,
-    offset: u64,
+    session: Option<FileTail>,
+    /// Keyed by agent id.
+    crew: BTreeMap<String, FileTail>,
 }
 
 pub struct Poll {
     /// The records belong to a different session than the previous poll's,
     /// so state built from earlier records is stale.
+    pub restarted: bool,
+    pub records: Vec<Record>,
+    /// Every subagent of the session, also those with no new records, since
+    /// their meta can change on its own.
+    pub crew: Vec<CrewPoll>,
+}
+
+pub struct CrewPoll {
+    pub id: String,
+    pub meta: CrewMeta,
+    /// The transcript shrank: records from earlier polls are stale.
     pub restarted: bool,
     pub records: Vec<Record>,
 }
@@ -299,7 +412,7 @@ impl Tail {
         Tail {
             dir,
             session: None,
-            offset: 0,
+            crew: BTreeMap::new(),
         }
     }
 
@@ -308,44 +421,52 @@ impl Tail {
     }
 
     pub fn session(&self) -> Option<&Path> {
-        self.session.as_deref()
+        self.session.as_ref().map(|s| s.path.as_path())
     }
 
     pub fn poll(&mut self) -> io::Result<Poll> {
         let newest = newest_transcript(&self.dir)?;
         let mut restarted = false;
-        if newest != self.session {
-            self.session = newest;
-            self.offset = 0;
+        if newest.as_deref() != self.session() {
+            self.session = newest.map(FileTail::new);
             restarted = true;
         }
-        let Some(path) = &self.session else {
+        let Some(session) = &mut self.session else {
             return Ok(Poll {
                 restarted,
                 records: Vec::new(),
+                crew: Vec::new(),
             });
         };
-
-        let mut file = File::open(path)?;
-        let len = file.metadata()?.len();
-        if len < self.offset {
-            self.offset = 0;
-            restarted = true;
+        let (shrank, records) = session.read(Source::Session)?;
+        restarted |= shrank;
+        if restarted {
+            self.crew.clear();
         }
-        file.seek(SeekFrom::Start(self.offset))?;
-        let mut buf = Vec::new();
-        file.take(len - self.offset).read_to_end(&mut buf)?;
 
-        // A last line without its newline is still being written: leave it
-        // for the next poll.
-        let complete = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-        self.offset += complete as u64;
-        let records = buf[..complete]
-            .split(|&b| b == b'\n')
-            .filter_map(|line| std::str::from_utf8(line).ok())
-            .flat_map(parse_line)
-            .collect();
-        Ok(Poll { restarted, records })
+        let subagents = session.path.with_extension("").join("subagents");
+        let mut crew = Vec::new();
+        for (id, path) in crew_transcripts(&subagents)? {
+            let tail = self.crew.entry(id.clone()).or_insert_with(|| FileTail::new(path));
+            let (restarted, records) = match tail.read(Source::Subagent) {
+                Ok(read) => read,
+                // Listed, then removed before the read.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let meta = read_meta(&subagents.join(format!("agent-{id}.meta.json")));
+            crew.push(CrewPoll {
+                id,
+                meta,
+                restarted,
+                records,
+            });
+        }
+        Ok(Poll {
+            restarted,
+            records,
+            crew,
+        })
     }
 }
 
@@ -418,6 +539,105 @@ mod tests {
     }
 
     #[test]
+    fn sidechain_lines_count_only_in_a_subagent_transcript() {
+        let line = r#"{"type":"assistant","isSidechain":true,"timestamp":"2026-01-01T10:00:00Z","requestId":"r1","message":{"usage":{"output_tokens":7},"content":[]}}"#;
+        assert!(parse_line(line, Source::Session).is_empty());
+        match parse_line(line, Source::Subagent).as_slice() {
+            [Record::Request { request_id, usage, .. }] => {
+                assert_eq!((request_id.as_str(), usage.output), ("r1", 7));
+            }
+            other => panic!("expected one request, got {other:?}"),
+        }
+    }
+
+    const SIDE_REQUEST: &str = r#"{"type":"assistant","isSidechain":true,"timestamp":"2026-01-01T10:00:01Z","requestId":"r1","message":{"usage":{"output_tokens":5},"content":[]}}"#;
+
+    fn crew_ids(poll: &Poll) -> Vec<(&str, usize)> {
+        poll.crew.iter().map(|c| (c.id.as_str(), c.records.len())).collect()
+    }
+
+    #[test]
+    fn follows_subagent_transcripts_as_they_appear() {
+        let dir = scratch_dir("crew");
+        append(&dir.join("s1.jsonl"), &format!("{PROMPT}\n"));
+        let subagents = dir.join("s1").join("subagents");
+        let mut t = Tail::new(dir.clone());
+        assert!(t.poll().unwrap().crew.is_empty());
+
+        fs::create_dir_all(&subagents).unwrap();
+        append(&subagents.join("agent-b2.jsonl"), &format!("{SIDE_REQUEST}\n"));
+        append(&subagents.join("agent-b2.meta.json"), "{}");
+        let poll = t.poll().unwrap();
+        assert!(!poll.restarted);
+        assert_eq!(crew_ids(&poll), [("b2", 1)]);
+
+        // Each transcript is read on from where the last poll stopped.
+        append(&subagents.join("agent-a1.jsonl"), &format!("{SIDE_REQUEST}\n{SIDE_REQUEST}\n"));
+        append(&subagents.join("agent-b2.jsonl"), &format!("{SIDE_REQUEST}\n"));
+        append(&subagents.join("notes.txt"), "not a transcript");
+        let poll = t.poll().unwrap();
+        assert_eq!(crew_ids(&poll), [("a1", 2), ("b2", 1)]);
+        assert_eq!(crew_ids(&t.poll().unwrap()), [("a1", 0), ("b2", 0)]);
+    }
+
+    #[test]
+    fn subagent_meta_tolerates_missing_and_partial_files() {
+        let dir = scratch_dir("meta");
+        append(&dir.join("s1.jsonl"), &format!("{PROMPT}\n"));
+        let subagents = dir.join("s1").join("subagents");
+        fs::create_dir_all(&subagents).unwrap();
+        let metas = [
+            ("full", r#"{"agentType":"pstack:poteto-agent","description":"Build it","model":"opus","effort":"xhigh","finished":true}"#),
+            ("partial", r#"{"description":"Scan logs","model":42}"#),
+            ("broken", r#"{"description":"#),
+        ];
+        for (id, meta) in metas {
+            append(&subagents.join(format!("agent-{id}.meta.json")), meta);
+        }
+        for id in ["full", "partial", "broken", "none"] {
+            append(&subagents.join(format!("agent-{id}.jsonl")), "");
+        }
+
+        let poll = Tail::new(dir).poll().unwrap();
+        let meta: BTreeMap<_, _> = poll.crew.iter().map(|c| (c.id.as_str(), &c.meta)).collect();
+        assert_eq!(
+            *meta["full"],
+            CrewMeta {
+                agent_type: Some("pstack:poteto-agent".into()),
+                description: Some("Build it".into()),
+                model: Some("opus".into()),
+                effort: Some("xhigh".into()),
+                finished: true,
+            }
+        );
+        assert_eq!(
+            *meta["partial"],
+            CrewMeta {
+                description: Some("Scan logs".into()),
+                ..CrewMeta::default()
+            }
+        );
+        assert_eq!(*meta["broken"], CrewMeta::default());
+        assert_eq!(*meta["none"], CrewMeta::default());
+    }
+
+    #[test]
+    fn a_new_session_drops_the_old_crew() {
+        let dir = scratch_dir("crew-switch");
+        append(&dir.join("old.jsonl"), &format!("{PROMPT}\n"));
+        fs::create_dir_all(dir.join("old/subagents")).unwrap();
+        append(&dir.join("old/subagents/agent-a1.jsonl"), &format!("{SIDE_REQUEST}\n"));
+        let mut t = Tail::new(dir.clone());
+        assert_eq!(crew_ids(&t.poll().unwrap()), [("a1", 1)]);
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        append(&dir.join("new.jsonl"), &format!("{TITLE}\n"));
+        let poll = t.poll().unwrap();
+        assert!(poll.restarted);
+        assert!(poll.crew.is_empty());
+    }
+
+    #[test]
     fn missing_project_folder_is_no_session() {
         let mut t = Tail::new(std::env::temp_dir().join("pitwall-does-not-exist"));
         let poll = t.poll().unwrap();
@@ -431,7 +651,7 @@ mod tests {
             let line = format!(
                 r#"{{"type":"assistant","timestamp":"2026-01-01T10:00:00Z","message":{{"content":[{{"type":"tool_use","id":"t","name":"{name}","input":{input}}}]}}}}"#
             );
-            match parse_line(&line).pop() {
+            match parse_line(&line, Source::Session).pop() {
                 Some(Record::ToolCall { summary, .. }) => summary,
                 other => panic!("expected a tool call, got {other:?}"),
             }

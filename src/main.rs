@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use telemetry::{CarState, Telemetry};
+use telemetry::{CarState, Team};
 use transcript::Tail;
 
 const USAGE: &str = "\
@@ -132,16 +132,14 @@ fn run() -> Result<(), String> {
             let poll = tail
                 .poll()
                 .map_err(|e| format!("{}: {e}", tail.dir().display()))?;
-            let mut t = Telemetry::default();
-            for record in poll.records {
-                t.apply(record);
-            }
+            let mut team = Team::default();
+            team.apply(poll);
             if args.json {
-                let out = snapshot::project(&t, tail.session(), limit, chrono::Utc::now());
+                let out = snapshot::project(&team, tail.session(), limit, chrono::Utc::now());
                 println!("{}", serde_json::to_string(&out).map_err(|e| e.to_string())?);
                 Ok(())
             } else {
-                snapshot(&cwd, &tail, &t, limit)
+                snapshot(&cwd, &tail, &team, limit)
             }
         }
         Command::Pane => {
@@ -185,22 +183,17 @@ fn open_pane() -> Result<(), String> {
 
 fn pane(cwd: &Path, mut tail: Tail, limit: u64) -> io::Result<()> {
     let mut terminal = ratatui::init();
-    let mut telemetry = Telemetry::default();
+    let mut team = Team::default();
     let result = loop {
         let error = match tail.poll() {
             Ok(poll) => {
-                if poll.restarted {
-                    telemetry = Telemetry::default();
-                }
-                for record in poll.records {
-                    telemetry.apply(record);
-                }
+                team.apply(poll);
                 None
             }
             Err(e) => Some(format!("{}: {e}", tail.dir().display())),
         };
         let view = ui::View {
-            telemetry: &telemetry,
+            team: &team,
             cwd,
             transcripts: tail.dir(),
             session: tail.session(),
@@ -235,7 +228,7 @@ fn quit_requested() -> io::Result<bool> {
     })
 }
 
-fn snapshot(cwd: &Path, tail: &Tail, t: &Telemetry, limit: u64) -> Result<(), String> {
+fn snapshot(cwd: &Path, tail: &Tail, team: &Team, limit: u64) -> Result<(), String> {
     let Some(session) = tail.session() else {
         return Err(format!(
             "no Claude Code session for {} in {}",
@@ -244,8 +237,10 @@ fn snapshot(cwd: &Path, tail: &Tail, t: &Telemetry, limit: u64) -> Result<(), St
         ));
     };
 
+    let t = &team.car;
+    let now = chrono::Utc::now();
     let totals = t.totals();
-    let state = match t.car_state(chrono::Utc::now()) {
+    let state = match t.car_state(now) {
         CarState::Idle => "idle".to_owned(),
         CarState::Parked { minutes } => format!("parked {minutes}m"),
         CarState::Thinking => "thinking".to_owned(),
@@ -298,5 +293,20 @@ fn snapshot(cwd: &Path, tail: &Tail, t: &Telemetry, limit: u64) -> Result<(), St
             entry.summary,
         );
     }
+    println!("crew         state requests output cache_read description");
+    for m in team.crew() {
+        let usage = m.telemetry.totals();
+        println!(
+            "  {:<18} {:<7} {:>5} {:>8} {:>10} {}",
+            m.id,
+            m.state(now).name(),
+            m.telemetry.request_count(),
+            usage.output,
+            usage.cache_read,
+            m.meta.description.as_deref().unwrap_or("-"),
+        );
+    }
+    println!("crew_output  {}", team.crew_totals().output);
+    println!("total_output {}", team.grand_totals().output);
     Ok(())
 }

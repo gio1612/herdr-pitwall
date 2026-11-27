@@ -6,12 +6,15 @@ use std::path::Path;
 use chrono::{Local, SecondsFormat};
 use serde::Serialize;
 
-use crate::telemetry::{CallStatus, CarState, Telemetry};
-use crate::transcript::Ts;
+use crate::telemetry::{CallStatus, CarState, CrewMember, Team};
+use crate::transcript::{Ts, Usage};
 
 const MINUTES: usize = 60;
 const RADIO_ROWS: usize = 30;
+const CREW_TOP_TOOLS: usize = 3;
 
+/// The fields without a `crew` prefix describe the car: the session's own
+/// transcript, without its subagents.
 #[derive(Serialize)]
 pub struct Snapshot<'a> {
     session: Option<Session<'a>>,
@@ -28,6 +31,13 @@ pub struct Snapshot<'a> {
     tools: Vec<Tool<'a>>,
     /// Newest first.
     radio: Vec<Radio<'a>>,
+    /// Subagents in order of first activity.
+    crew: Vec<Crew<'a>>,
+    crew_totals: Totals,
+    /// Car and crew.
+    grand_totals: Totals,
+    /// As `output_per_minute`, for the crew.
+    crew_output_per_minute: Vec<u64>,
 }
 
 #[derive(Serialize)]
@@ -61,6 +71,46 @@ struct Totals {
     thinking: u64,
 }
 
+impl From<Usage> for Totals {
+    fn from(u: Usage) -> Self {
+        Totals {
+            input: u.input,
+            output: u.output,
+            cache_read: u.cache_read,
+            cache_write: u.cache_write,
+            thinking: u.thinking,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Crew<'a> {
+    /// The `<id>` of `agent-<id>.jsonl`.
+    id: &'a str,
+    description: Option<&'a str>,
+    agent_type: Option<&'a str>,
+    model: Option<&'a str>,
+    effort: Option<&'a str>,
+    finished: bool,
+    state: &'static str,
+    clock_seconds: i64,
+    requests: usize,
+    totals: Totals,
+    context_used: u64,
+    tool_calls: u32,
+    errors: u32,
+    /// Most calls first, at most three.
+    top_tools: Vec<TopTool<'a>>,
+    /// The tool of the newest call.
+    last_tool: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct TopTool<'a> {
+    name: &'a str,
+    calls: u32,
+}
+
 #[derive(Serialize)]
 struct Tool<'a> {
     name: &'a str,
@@ -85,8 +135,8 @@ struct Radio<'a> {
     duration_ms: Option<i64>,
 }
 
-pub fn project<'a>(t: &'a Telemetry, session: Option<&Path>, context_limit: u64, now: Ts) -> Snapshot<'a> {
-    let totals = t.totals();
+pub fn project<'a>(team: &'a Team, session: Option<&Path>, context_limit: u64, now: Ts) -> Snapshot<'a> {
+    let t = &team.car;
     Snapshot {
         session: session.map(|path| Session {
             path: path.to_string_lossy().into_owned(),
@@ -106,13 +156,7 @@ pub fn project<'a>(t: &'a Telemetry, session: Option<&Path>, context_limit: u64,
             limit: context_limit,
         },
         cache_hit: t.cache_hit_rate(),
-        totals: Totals {
-            input: totals.input,
-            output: totals.output,
-            cache_read: totals.cache_read,
-            cache_write: totals.cache_write,
-            thinking: totals.thinking,
-        },
+        totals: t.totals().into(),
         output_per_minute: t.output_per_minute(now, MINUTES),
         tools: t
             .tools_ranked()
@@ -150,26 +194,60 @@ pub fn project<'a>(t: &'a Telemetry, session: Option<&Path>, context_limit: u64,
                 },
             })
             .collect(),
+        crew: team.crew().iter().map(|m| crew(m, now)).collect(),
+        crew_totals: team.crew_totals().into(),
+        grand_totals: team.grand_totals().into(),
+        crew_output_per_minute: team.crew_output_per_minute(now, MINUTES),
+    }
+}
+
+fn crew(m: &CrewMember, now: Ts) -> Crew<'_> {
+    let t = &m.telemetry;
+    let tools = t.tools_ranked();
+    Crew {
+        id: &m.id,
+        description: m.meta.description.as_deref(),
+        agent_type: m.meta.agent_type.as_deref(),
+        model: m.model(),
+        effort: m.meta.effort.as_deref(),
+        finished: m.meta.finished,
+        state: m.state(now).name(),
+        clock_seconds: m.clock_seconds(now),
+        requests: t.request_count(),
+        totals: t.totals().into(),
+        context_used: t.context_used(),
+        tool_calls: tools.iter().map(|(_, s)| s.calls).sum(),
+        errors: tools.iter().map(|(_, s)| s.errors).sum(),
+        top_tools: tools
+            .iter()
+            .take(CREW_TOP_TOOLS)
+            .map(|&(name, stats)| TopTool {
+                name,
+                calls: stats.calls,
+            })
+            .collect(),
+        last_tool: t.radio().next().map(|entry| entry.tool.as_str()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transcript::parse_line;
+    use crate::transcript::{Source, Tail, parse_line};
     use serde_json::{Value, json};
 
-    fn fold(jsonl: &str) -> Telemetry {
-        let mut t = Telemetry::default();
-        for record in jsonl.lines().flat_map(parse_line) {
-            t.apply(record);
+    /// A session without subagents.
+    fn fold(jsonl: &str) -> Team {
+        let mut team = Team::default();
+        for record in jsonl.lines().flat_map(|line| parse_line(line, Source::Session)) {
+            team.car.apply(record);
         }
-        t
+        team
     }
 
     /// The JSON a reader gets, with radio times moved to UTC so the test does
     /// not depend on the machine's zone.
-    fn json_at(t: &Telemetry, session: Option<&Path>, now: &str) -> Value {
+    fn json_at(t: &Team, session: Option<&Path>, now: &str) -> Value {
         let mut v = serde_json::to_value(project(t, session, 200_000, now.parse().unwrap())).unwrap();
         for entry in v["radio"].as_array_mut().unwrap() {
             let ts = chrono::DateTime::parse_from_rfc3339(entry["ts"].as_str().unwrap()).unwrap();
@@ -185,6 +263,7 @@ mod tests {
         // req_1 (300 out) three minutes before 10:03, req_2 (50 out) one minute before.
         per_minute[56] = 300;
         per_minute[58] = 50;
+        let totals = json!({ "input": 14, "output": 350, "cache_read": 2500, "cache_write": 700, "thinking": 120 });
         assert_eq!(
             json_at(&t, Some(Path::new("/p/s1.jsonl")), "2026-01-01T10:03:30Z"),
             json!({
@@ -194,8 +273,12 @@ mod tests {
                 "clock_seconds": 210,
                 "context": { "used": 1704, "limit": 200000 },
                 "cache_hit": 2500.0 / 3214.0,
-                "totals": { "input": 14, "output": 350, "cache_read": 2500, "cache_write": 700, "thinking": 120 },
+                "totals": totals,
                 "output_per_minute": per_minute,
+                "crew": [],
+                "crew_totals": { "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "thinking": 0 },
+                "grand_totals": totals,
+                "crew_output_per_minute": vec![0; 60],
                 "tools": [
                     { "name": "Bash", "calls": 2, "errors": 1, "in_flight": 0, "last_ms": 4000, "avg_ms": 2750, "max_ms": 4000, "best": false },
                     { "name": "Read", "calls": 1, "errors": 0, "in_flight": 0, "last_ms": 250, "avg_ms": 250, "max_ms": 250, "best": true },
@@ -239,9 +322,57 @@ mod tests {
             json!({ "kind": "parked", "idle_minutes": 40 })
         );
 
-        let none = json_at(&Telemetry::default(), None, "2026-01-01T10:00:00Z");
+        let none = json_at(&Team::default(), None, "2026-01-01T10:00:00Z");
         assert_eq!(none["session"], Value::Null);
         assert_eq!(none["cache_hit"], Value::Null);
         assert_eq!(none["tools"], json!([]));
+        assert_eq!(none["crew"], json!([]));
+    }
+
+    #[test]
+    fn fixture_crew_as_json() {
+        let mut team = Team::default();
+        let mut tail = Tail::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/crew"));
+        team.apply(tail.poll().unwrap());
+        let v = json_at(&team, Some(Path::new("/p/s1.jsonl")), "2026-01-01T10:03:30Z");
+
+        let usage = |input, output, cache_read, cache_write| {
+            json!({ "input": input, "output": output, "cache_read": cache_read, "cache_write": cache_write, "thinking": 0 })
+        };
+        assert_eq!(
+            v["crew"],
+            json!([
+                {
+                    "id": "c3", "description": "Find the config", "agent_type": null,
+                    "model": "claude-opus-5-5", "effort": null, "finished": false,
+                    "state": "done", "clock_seconds": 3, "requests": 1,
+                    "totals": usage(2, 15, 1000, 0), "context_used": 1002,
+                    "tool_calls": 0, "errors": 0, "top_tools": [], "last_tool": null,
+                },
+                {
+                    "id": "a1", "description": "Review the diff", "agent_type": "pstack:poteto-agent",
+                    "model": "opus", "effort": "xhigh", "finished": true,
+                    "state": "done", "clock_seconds": 100, "requests": 3,
+                    "totals": usage(19, 400, 16_900, 1_300), "context_used": 6304,
+                    "tool_calls": 4, "errors": 1,
+                    "top_tools": [{ "name": "Bash", "calls": 2 }, { "name": "Read", "calls": 1 }, { "name": "SubagentHandback", "calls": 1 }],
+                    "last_tool": "SubagentHandback",
+                },
+                {
+                    "id": "b2", "description": null, "agent_type": null,
+                    "model": "claude-haiku-4-5", "effort": null, "finished": false,
+                    "state": "running", "clock_seconds": 150, "requests": 1,
+                    "totals": usage(7, 30, 0, 900), "context_used": 907,
+                    "tool_calls": 1, "errors": 0, "top_tools": [{ "name": "Grep", "calls": 1 }], "last_tool": "Grep",
+                },
+            ])
+        );
+        assert_eq!(v["totals"], usage(5, 100, 4_100, 150));
+        assert_eq!(v["crew_totals"], usage(28, 445, 17_900, 2_200));
+        assert_eq!(v["grand_totals"], usage(33, 545, 22_000, 2_350));
+        let mut crew_per_minute = vec![0; 60];
+        crew_per_minute[56] = 335;
+        crew_per_minute[57] = 110;
+        assert_eq!(v["crew_output_per_minute"], json!(crew_per_minute));
     }
 }

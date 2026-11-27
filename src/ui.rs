@@ -9,11 +9,11 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Sparkline, Table};
 
-use crate::telemetry::{CallStatus, CarState, Telemetry, ToolStats};
+use crate::telemetry::{CallStatus, CarState, Team, Telemetry, ToolStats};
 use crate::transcript::Ts;
 
 pub struct View<'a> {
-    pub telemetry: &'a Telemetry,
+    pub team: &'a Team,
     pub cwd: &'a Path,
     pub transcripts: &'a Path,
     pub session: Option<&'a Path>,
@@ -39,7 +39,7 @@ const TOWER_MAX_ROWS: usize = 8;
 pub fn render(frame: &mut Frame, view: &View) {
     let area = frame.area();
     frame.render_widget(Block::new().style(Style::new().bg(BG).fg(TEXT)), area);
-    let t = view.telemetry;
+    let t = &view.team.car;
 
     if view.session.is_none() || view.error.is_some() {
         let [header, body] = Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).areas(area);
@@ -101,7 +101,7 @@ fn render_split_row(frame: &mut Frame, area: Rect, left: Line, right: Line, keep
 }
 
 fn render_header(frame: &mut Frame, area: Rect, view: &View) {
-    let t = view.telemetry;
+    let t = &view.team.car;
     let [top, bottom] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
 
     let state = t.car_state(view.now);
@@ -219,7 +219,7 @@ fn gauge_row(frame: &mut Frame, area: Rect, label: &str, ratio: f64, color: Colo
 }
 
 fn render_gauges(frame: &mut Frame, area: Rect, view: &View) {
-    let t = view.telemetry;
+    let t = &view.team.car;
     let [fuel, tyres] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
 
     let used = t.context_used();
@@ -270,7 +270,7 @@ fn render_gauges(frame: &mut Frame, area: Rect, view: &View) {
 }
 
 fn render_telemetry(frame: &mut Frame, area: Rect, view: &View, spark_height: u16) {
-    let t = view.telemetry;
+    let t = &view.team.car;
     let [head, spark, totals] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(spark_height),
@@ -401,7 +401,7 @@ fn time_cell(ms: Option<i64>, color: Color) -> Cell<'static> {
 }
 
 fn render_radio(frame: &mut Frame, area: Rect, view: &View) {
-    let t = view.telemetry;
+    let t = &view.team.car;
     let [head, table] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
     section(frame, head, "TEAM RADIO", "tool calls, newest first".to_owned());
 
@@ -488,7 +488,7 @@ fn race_clock(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transcript::parse_line;
+    use crate::transcript::{Source, parse_line};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -502,17 +502,18 @@ mod tests {
             .join("\n")
     }
 
-    fn session() -> Telemetry {
-        let mut t = Telemetry::default();
-        for record in include_str!("../tests/fixtures/session.jsonl").lines().flat_map(parse_line) {
-            t.apply(record);
+    fn session() -> Team {
+        let mut team = Team::default();
+        let lines = include_str!("../tests/fixtures/session.jsonl").lines();
+        for record in lines.flat_map(|line| parse_line(line, Source::Session)) {
+            team.car.apply(record);
         }
-        t
+        team
     }
 
-    fn view<'a>(t: &'a Telemetry, session: Option<&'a Path>) -> View<'a> {
+    fn view<'a>(team: &'a Team, session: Option<&'a Path>) -> View<'a> {
         View {
-            telemetry: t,
+            team,
             cwd: Path::new("/repo"),
             transcripts: Path::new("/home/me/.claude/projects/-repo"),
             session,
@@ -547,7 +548,7 @@ mod tests {
 
     #[test]
     fn without_a_session_says_what_it_waits_for() {
-        let t = Telemetry::default();
+        let t = Team::default();
         let screen = draw(&view(&t, None), 60, 20);
         assert!(screen.contains("NO SIGNAL"), "{screen}");
         assert!(screen.contains("/repo"), "{screen}");
