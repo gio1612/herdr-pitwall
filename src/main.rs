@@ -308,5 +308,13 @@ fn snapshot(cwd: &Path, tail: &Tail, team: &Team, limit: u64) -> Result<(), Stri
     }
     println!("crew_output  {}", team.crew_totals().output);
     println!("total_output {}", team.grand_totals().output);
+    println!("skills       typed model errors requests output crew_output");
+    for (name, s) in team.skills() {
+        println!(
+            "  {name:<32} {:>5} {:>5} {:>6} {:>8} {:>8} {:>11}",
+            s.typed, s.model_calls, s.errors, s.requests, s.usage.output, s.crew_output,
+        );
+    }
+    println!("active_skill {}", t.active_skill().unwrap_or("-"));
     Ok(())
 }

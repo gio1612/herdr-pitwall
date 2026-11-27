@@ -9,7 +9,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Sparkline, Table};
 
-use crate::telemetry::{CallStatus, CarState, CrewMember, CrewState, Team, Telemetry, ToolStats};
+use crate::telemetry::{CallStatus, CarState, CrewMember, CrewState, SkillStats, Team, Telemetry, ToolStats};
 use crate::transcript::Ts;
 
 pub struct View<'a> {
@@ -38,6 +38,7 @@ const PAPAYA: Color = Color::Rgb(255, 135, 0);
 
 const TOWER_MAX_ROWS: usize = 8;
 const CREW_MAX_ROWS: usize = 6;
+const STRATEGY_MAX_ROWS: usize = 5;
 
 pub fn render(frame: &mut Frame, view: &View) {
     let area = frame.area();
@@ -60,6 +61,9 @@ pub fn render(frame: &mut Frame, view: &View) {
     let show_tower = area.height >= 18;
     let crew_rows = view.team.crew().len().min(CREW_MAX_ROWS) as u16;
     let show_crew = crew_rows > 0 && show_tower;
+    let skills = view.team.skills();
+    let strategy_rows = skills.len().min(STRATEGY_MAX_ROWS) as u16;
+    let show_strategy = strategy_rows > 0 && show_tower;
     let mut constraints = vec![
         Constraint::Length(2),
         Constraint::Length(2),
@@ -67,6 +71,9 @@ pub fn render(frame: &mut Frame, view: &View) {
     ];
     if show_crew {
         constraints.push(Constraint::Length(2 + crew_rows));
+    }
+    if show_strategy {
+        constraints.push(Constraint::Length(2 + strategy_rows));
     }
     if show_tower {
         constraints.push(Constraint::Length(2 + tower_rows));
@@ -80,6 +87,10 @@ pub fn render(frame: &mut Frame, view: &View) {
     let mut next = 3;
     if show_crew {
         render_crew(frame, areas[next], view);
+        next += 1;
+    }
+    if show_strategy {
+        render_strategy(frame, areas[next], view, &skills);
         next += 1;
     }
     if show_tower {
@@ -162,16 +173,21 @@ fn render_header(frame: &mut Frame, area: Rect, view: &View) {
         .title()
         .map(str::to_owned)
         .unwrap_or_else(|| view.cwd.display().to_string());
-    render_split_row(
-        frame,
-        bottom,
-        Line::from(Span::styled(format!(" {title}"), Style::new().fg(TEXT))),
-        Line::from(Span::styled(
-            format!("{} ", t.model().unwrap_or("-")),
-            Style::new().fg(TRACE),
-        )),
-        Keep::Right,
-    );
+    let title = Line::from(Span::styled(format!(" {title}"), Style::new().fg(TEXT)));
+    let mut right = vec![Span::styled(format!("{} ", t.model().unwrap_or("-")), Style::new().fg(TRACE))];
+    // The running skill joins the model only where the title stays whole.
+    if let Some(skill) = t.active_skill() {
+        let marked = [
+            Span::styled("▶ ", Style::new().fg(YELLOW)),
+            Span::styled(skill_label(skill).0.to_owned(), Style::new().fg(TEXT).bold()),
+            Span::styled(" · ", Style::new().fg(DIM)),
+        ];
+        let width = title.width() + 1 + Line::from(marked.to_vec()).width() + Line::from(right.clone()).width();
+        if width <= usize::from(bottom.width) {
+            right.splice(0..0, marked);
+        }
+    }
+    render_split_row(frame, bottom, title, Line::from(right), Keep::Right);
 }
 
 fn since(minutes: i64) -> String {
@@ -215,20 +231,36 @@ fn section(frame: &mut Frame, area: Rect, title: &str, note: String) {
     render_split_row(frame, area, left, right, Keep::Left);
 }
 
-/// A flat telemetry bar on a dark track, with eighth-cell resolution.
-fn bar(width: u16, ratio: f64, color: Color) -> Vec<Span<'static>> {
+/// A flat telemetry bar on a dark track, with eighth-cell resolution. The
+/// parts are shares of the width, stacked from the left in their colours.
+fn bar(width: u16, parts: &[(f64, Color)]) -> Vec<Span<'static>> {
     const PARTIAL: [&str; 8] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
-    let width = usize::from(width);
-    let eighths = (ratio.clamp(0.0, 1.0) * (width * 8) as f64).round() as usize;
-    let (full, rest) = (eighths / 8, eighths % 8);
-    let mut spans = vec![Span::styled("█".repeat(full), Style::new().fg(color))];
-    let mut used = full;
-    if rest > 0 && used < width {
-        spans.push(Span::styled(PARTIAL[rest], Style::new().fg(color).bg(TRACK)));
-        used += 1;
-    }
-    spans.push(Span::styled(" ".repeat(width - used), Style::new().bg(TRACK)));
-    spans
+    let eighths = usize::from(width) * 8;
+    // Where each part ends, in eighths of a cell.
+    let mut sum = 0.0;
+    let ends: Vec<(usize, Color)> = parts
+        .iter()
+        .map(|&(ratio, color)| {
+            sum = (sum + ratio.max(0.0)).min(1.0);
+            ((sum * eighths as f64).round() as usize, color)
+        })
+        .collect();
+    let color_at = |eighth: usize| ends.iter().find(|(end, _)| eighth < *end).map(|&(_, color)| color);
+    (0..eighths)
+        .step_by(8)
+        .map(|start| {
+            let left = color_at(start);
+            let filled = (start..start + 8).take_while(|&e| color_at(e) == left).count();
+            match left {
+                None => Span::styled(" ", Style::new().bg(TRACK)),
+                Some(color) if filled == 8 => Span::styled("█", Style::new().fg(color)),
+                Some(color) => Span::styled(
+                    PARTIAL[filled],
+                    Style::new().fg(color).bg(color_at(start + filled).unwrap_or(TRACK)),
+                ),
+            }
+        })
+        .collect()
 }
 
 fn gauge_row(frame: &mut Frame, area: Rect, label: &str, ratio: f64, color: Color, readout: Vec<Span<'static>>) {
@@ -240,7 +272,7 @@ fn gauge_row(frame: &mut Frame, area: Rect, label: &str, ratio: f64, color: Colo
     ])
     .areas(area);
     frame.render_widget(Paragraph::new(Span::styled(format!(" {label}"), Style::new().fg(DIM).bold())), name);
-    frame.render_widget(Paragraph::new(Line::from(bar(track.width, ratio, color))), track);
+    frame.render_widget(Paragraph::new(Line::from(bar(track.width, &[(ratio, color)]))), track);
     frame.render_widget(Paragraph::new(readout).alignment(Alignment::Right), value);
 }
 
@@ -448,6 +480,109 @@ fn render_crew(frame: &mut Frame, area: Rect, view: &View) {
     let header = Row::new(header.into_iter().map(|h| {
         Cell::from(Line::from(Span::styled(h, Style::new().fg(DIM))).alignment(
             if matches!(h, "" | "AGENT" | "MODEL") { Alignment::Left } else { Alignment::Right },
+        ))
+    }));
+    frame.render_widget(Table::new(rows, widths).header(header).column_spacing(1), table);
+}
+
+/// A skill's name and its plugin: `("poteto-mode", Some("pstack"))` for
+/// `pstack:poteto-mode`. The plugin reads as a tag after the name, so a
+/// narrow column cuts it first.
+fn skill_label(name: &str) -> (&str, Option<&str>) {
+    match name.split_once(':') {
+        Some((plugin, skill)) => (skill, Some(plugin)),
+        None => (name, None),
+    }
+}
+
+fn percent(part: u64, whole: u64) -> String {
+    if whole == 0 { "-".to_owned() } else { format!("{:.0}%", part as f64 * 100.0 / whole as f64) }
+}
+
+fn render_strategy(frame: &mut Frame, area: Rect, view: &View, skills: &[(&str, SkillStats)]) {
+    let [head, table] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    let grand = view.team.grand_totals().output;
+    let credited: u64 = skills.iter().map(|(_, s)| s.usage.output).sum();
+    let n = skills.len();
+    let mut note = format!("{n} {} · {} of output", if n == 1 { "skill" } else { "skills" }, percent(credited, grand));
+    let more = skills.len().saturating_sub(STRATEGY_MAX_ROWS);
+    if more > 0 {
+        note.push_str(&format!(" · {more} more not shown"));
+    }
+    section(frame, head, "STRATEGY", note);
+
+    // Columns go as the pane narrows: how each skill started, then the bar.
+    let wide = area.width >= 64;
+    let medium = area.width >= 46;
+    const BAR: u16 = 8;
+    let shown = &skills[..skills.len().min(STRATEGY_MAX_ROWS)];
+    let started = |s: &SkillStats| {
+        let mut spans = vec![
+            Span::styled("typed ", Style::new().fg(DIM)),
+            Span::styled(s.typed.to_string(), Style::new().fg(TEXT)),
+            Span::styled(" · model ", Style::new().fg(DIM)),
+            Span::styled(s.model_calls.to_string(), Style::new().fg(TEXT)),
+        ];
+        if s.errors > 0 {
+            spans.push(Span::styled(format!(" ✗{}", s.errors), Style::new().fg(F1_RED).bold()));
+        }
+        Line::from(spans)
+    };
+    let mut header = vec!["", "SKILL"];
+    let mut widths = vec![Constraint::Length(1), Constraint::Min(8)];
+    if wide {
+        header.push("STARTED");
+        let width = shown.iter().map(|(_, s)| started(s).width()).max().unwrap_or(0);
+        widths.push(Constraint::Length(width as u16));
+    }
+    header.extend(["REQ", "OUT", if medium { "SHARE" } else { "%" }]);
+    widths.extend([
+        Constraint::Length(4),
+        Constraint::Length(6),
+        Constraint::Length(if medium { BAR + 5 } else { 4 }),
+    ]);
+
+    let active = view.team.car.active_skill();
+    let rows = shown.iter().map(|&(name, ref s)| {
+        let running = active == Some(name);
+        let (skill, plugin) = skill_label(name);
+        let mut label = vec![Span::styled(
+            skill.to_owned(),
+            Style::new().fg(if running { YELLOW } else { TEXT }).bold(),
+        )];
+        if let Some(plugin) = plugin {
+            label.push(Span::styled(format!(" {plugin}"), Style::new().fg(DIM)));
+        }
+        let right = |line: Line<'static>| Cell::from(line.alignment(Alignment::Right));
+        let mut cells = vec![
+            Cell::from(Span::styled(if running { "▶" } else { " " }, Style::new().fg(YELLOW))),
+            Cell::from(Line::from(label)),
+        ];
+        if wide {
+            cells.push(Cell::from(started(s)));
+        }
+        let crew = s.crew_output as f64 / grand.max(1) as f64;
+        let car = (s.usage.output - s.crew_output) as f64 / grand.max(1) as f64;
+        let mut share = Vec::new();
+        if medium {
+            share.extend(bar(BAR, &[(car, TRACE), (crew, PAPAYA)]));
+            share.push(Span::raw(" "));
+        }
+        share.push(Span::styled(
+            format!("{:>4}", percent(s.usage.output, grand)),
+            Style::new().fg(TEXT),
+        ));
+        cells.extend([
+            right(Line::from(Span::styled(s.requests.to_string(), Style::new().fg(TEXT)))),
+            right(Line::from(Span::styled(tokens(s.usage.output), Style::new().fg(TEXT).bold()))),
+            right(Line::from(share)),
+        ]);
+        Row::new(cells)
+    });
+
+    let header = Row::new(header.into_iter().map(|h| {
+        Cell::from(Line::from(Span::styled(h, Style::new().fg(DIM))).alignment(
+            if matches!(h, "" | "SKILL" | "STARTED") { Alignment::Left } else { Alignment::Right },
         ))
     }));
     frame.render_widget(Table::new(rows, widths).header(header).column_spacing(1), table);
@@ -707,9 +842,56 @@ mod tests {
         assert!(!solo.contains("TOTAL"), "{solo}");
     }
 
+    /// The fixture session s1 with a subagent, both using skills.
+    fn skills_session() -> Team {
+        let mut team = Team::default();
+        let mut tail = Tail::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/skills"));
+        team.apply(tail.poll().unwrap());
+        team
+    }
+
+    #[test]
+    fn shows_the_strategy_only_when_skills_ran() {
+        let team = skills_session();
+        let screen = draw(&view(&team, Some(Path::new("/s1.jsonl"))), 70, 40);
+        if std::env::var_os("PITWALL_PRINT").is_some() {
+            println!("{screen}");
+        }
+        // 420 of 457 output tokens are credited to a skill; technical-writing has 320.
+        for text in ["4 skills · 92% of output", "technical-writing", "poteto-mode pstack", "typed 1 · model 0", "✗1", "70%"] {
+            assert!(screen.contains(text), "missing {text:?} in\n{screen}");
+        }
+        let at = |text| screen.find(text).unwrap_or_else(|| panic!("missing {text:?} in\n{screen}"));
+        assert!(at("PIT CREW") < at("STRATEGY") && at("STRATEGY") < at("TIMING TOWER"), "{screen}");
+
+        for team in [session(), crew_session()] {
+            let screen = draw(&view(&team, Some(Path::new("/s.jsonl"))), 70, 40);
+            assert!(!screen.contains("STRATEGY"), "{screen}");
+        }
+    }
+
+    #[test]
+    fn the_header_names_the_running_skill_where_the_title_stays_whole() {
+        // The fixture up to req_1, which runs under pstack:poteto-mode.
+        let mut team = Team::default();
+        let mut parser = Parser::new(Source::Session);
+        let lines = include_str!("../tests/fixtures/skills/s1.jsonl").lines().take(9);
+        for record in lines.flat_map(|line| parser.line(line)) {
+            team.car.apply(record);
+        }
+        let header = |width| {
+            let screen = draw(&view(&team, Some(Path::new("/s1.jsonl"))), width, 40);
+            screen.lines().nth(1).unwrap().to_owned()
+        };
+        assert!(header(70).contains(" Write the race plan"), "{}", header(70));
+        assert!(header(70).contains("▶ poteto-mode · claude-opus-5-5"), "{}", header(70));
+        assert!(header(40).contains(" Write the race plan"), "{}", header(40));
+        assert!(!header(40).contains("poteto-mode"), "{}", header(40));
+    }
+
     #[test]
     fn narrow_and_short_panes_still_draw() {
-        for t in [session(), crew_session()] {
+        for t in [session(), crew_session(), skills_session()] {
             for (w, h) in [(40, 20), (30, 10), (12, 4), (1, 1)] {
                 let screen = draw(&view(&t, Some(Path::new("/s.jsonl"))), w, h);
                 if std::env::var_os("PITWALL_PRINT").is_some() {
