@@ -408,7 +408,8 @@ fn render_crew(frame: &mut Frame, area: Rect, view: &View) {
         .filter(|m| m.state(view.now) == CrewState::Running)
         .count();
     let earlier = crew.len().saturating_sub(CREW_MAX_ROWS);
-    let mut note = format!("{} agents · {running} running", crew.len());
+    let agents = if crew.len() == 1 { "agent" } else { "agents" };
+    let mut note = format!("{} {agents} · {running} running", crew.len());
     if earlier > 0 {
         note.push_str(&format!(" · {earlier} earlier not shown"));
     }
