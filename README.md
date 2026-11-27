@@ -37,7 +37,7 @@ Pitwall names the skill of a read from the file's path, the way Claude Code name
 
 Every file in the folder counts for the skill: `SKILL.md`, and also files such as `worker.md` or `playbooks/feature.md`. Each file counts once per transcript, so a second read of a file in the same transcript adds nothing. A read counts when the model makes the call, also when the call fails. A `Bash` command counts too when it names a skill's `.md` file by a literal absolute path, as in `cat /…/skills/unslop/SKILL.md | head -80`. A path built from a variable or a glob (`cat $K/$s/SKILL.md`) only resolves in the shell, so it does not count.
 
-The transcript does not record the model's context window. Pitwall assumes 200,000 tokens. Set `PITWALL_CONTEXT_LIMIT` to change it, for example to `1000000` for a 1M-context model.
+The transcript does not record the model's context window. Pitwall assumes 1,000,000 tokens. Set `PITWALL_CONTEXT_LIMIT` to change it, for example to `200000` for a 200k-context model.
 
 ## Install
 

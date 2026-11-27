@@ -21,9 +21,9 @@ usage: pitwall [pane] [--cwd DIR]             live pitwall screen (q or Esc quit
 
 Shows telemetry for the newest Claude Code session started in DIR.
 DIR defaults to $PITWALL_CWD, then the focused herdr pane's cwd, then the
-current directory. $PITWALL_CONTEXT_LIMIT sets the context window (default 200000).";
+current directory. $PITWALL_CONTEXT_LIMIT sets the context window (default 1000000).";
 
-const DEFAULT_CONTEXT_LIMIT: u64 = 200_000;
+const DEFAULT_CONTEXT_LIMIT: u64 = 1_000_000;
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 enum Command {
