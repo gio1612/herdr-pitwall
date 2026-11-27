@@ -71,6 +71,10 @@ Focus the pane that runs Claude Code and press the key. Press `q` or `Esc` in th
 
 The `herdr-app-mod/` folder holds the screen as a mod for the Herdr desktop app (`herdr-app`). The mod only draws. Every 1.5 seconds it runs `pitwall snapshot --json` and shows what the binary prints.
 
+The mod puts the four lists in two tabbed panels under `TELEMETRY`. The upper panel holds `PIT CREW` and `STRATEGY`. The lower panel holds `TIMING TOWER` and `TEAM RADIO`. Click a title in a panel's header to show that list. The red bar marks the list that shows. Each title except `TEAM RADIO` has its row count, and a narrow pane drops the counts. Each mod copy remembers its picks in `localStorage`, and a new copy starts on `PIT CREW` and `TEAM RADIO`.
+
+A title shows only when its list has rows, and `TEAM RADIO` always shows. Without subagents and skills, the upper panel is gone. The upper panel grows to 5 crew rows or 6 skill rows, and it gives rows up in a short pane. The lower panel takes the rest of the pane. A list longer than its panel scrolls. `PIT CREW` lists the newest subagent first, so the running ones are at the top.
+
 The mod runs the binary at the path in the `PITWALL` constant at the top of `herdr-app-mod/main.js`. If the repository is not at `~/Projects/pitwall`, change that path first.
 
 1. Build the binary:
@@ -102,6 +106,8 @@ The mod runs the binary at the path in the `PITWALL` constant at the top of `her
 Focus the pane that runs Claude Code and press the key. The mod pane watches the folder of the terminal that had focus when it opened. It keeps that folder when focus moves, also onto the mod pane itself.
 
 To watch a fixed folder, give the pane a `cwd` prop: `"args": { "direction": "right", "mod": "pitwall", "props": { "cwd": "/path/to/project" } }`. Without the prop, a pane that restarts reads its folder again: after an app start, or after a change to the mod's files. It takes the focused terminal, or the agent terminal in the focused tab when a mod pane has focus.
+
+To start a pane on other lists, give it an `upper` prop (`crew` or `strategy`) or a `lower` prop (`tower` or `radio`). A prop wins over the remembered pick when the pane starts.
 
 `mod.json` sets `"place": "none"`, so Herdr does not add the mod to a layout on its own.
 
