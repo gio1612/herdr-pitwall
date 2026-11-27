@@ -13,8 +13,8 @@ const MINUTES: usize = 60;
 const RADIO_ROWS: usize = 30;
 const CREW_TOP_TOOLS: usize = 3;
 
-/// The fields without a `crew` prefix describe the car: the session's own
-/// transcript, without its subagents.
+/// The fields before `crew` describe the car: the session's own transcript,
+/// without its subagents.
 #[derive(Serialize)]
 pub struct Snapshot<'a> {
     session: Option<Session<'a>>,

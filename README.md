@@ -9,11 +9,14 @@ Pitwall is a [herdr](https://herdr.dev) plugin that shows live telemetry for the
 | Header | Car state (`IDLE`, `THINKING`, or `TOOL <name>`), session title, model, laps (human prompts), and the session clock. |
 | `FUEL` | Context fill of the latest request against the context limit. |
 | `TYRES` | Cache hit rate: cache reads over all input-side tokens. The bar is green at 80% or more, yellow at 50% or more, red below. The compound chip follows tyre compounds: soft (S) at 80% or more, medium (M) at 50% or more, hard (H) below. |
-| `TELEMETRY` | Output tokens per minute, and session totals for input, output, cache read, cache write, and thinking tokens. |
+| `TELEMETRY` | Output tokens per minute, and session totals for input, output, cache read, cache write, and thinking tokens. The totals cover the main session, called the car. With subagents, the crew's output stacks on the per-minute bars in a second colour, and a `CAR` / `CREW` / `TOTAL` line splits the output total. |
+| `PIT CREW` | One row per subagent, in the order they started: a status light for running, done, or parked, its task, model and effort, output and cache-read tokens, tool calls, errors, and clock. The section shows only when the session has subagents. |
 | `TIMING TOWER` | Tools ranked by calls, with errors and the last, average, and maximum duration. The last time is purple for the tool's best, green when it is no slower than average, and yellow when it is slower. `▶` marks a running tool. |
 | `TEAM RADIO` | The last 50 tool calls, newest first, with their target, status (`RUN`, `OK`, `ERR`, or `DNF`), and duration. |
 
-Pitwall reads the transcripts that Claude Code writes to `~/.claude/projects/<folder>/<session>.jsonl`. It follows the newest transcript in the folder and switches when a newer one appears. It counts each API request once, although Claude Code writes one line per content block. Subagent work is not included.
+Pitwall reads the transcripts that Claude Code writes to `~/.claude/projects/<folder>/<session>.jsonl`. It follows the newest transcript in the folder and switches when a newer one appears. It counts each API request once, although Claude Code writes one line per content block.
+
+Subagents write their own transcripts to `<session>/subagents/agent-<id>.jsonl`, with an `agent-<id>.meta.json` beside each that gives its task, model, effort, and whether it finished. Pitwall reads both and picks up new subagents while the session runs. Its crew numbers are sums over every request. Claude Code's own "subagent tokens" figure is about the subagent's final context size, so it is much smaller than Pitwall's sum.
 
 The transcript does not record the model's context window. Pitwall assumes 200,000 tokens. Set `PITWALL_CONTEXT_LIMIT` to change it, for example to `1000000` for a 1M-context model.
 
@@ -89,7 +92,7 @@ To watch a fixed folder, give the pane a `cwd` prop: `"args": { "direction": "ri
 | --- | --- |
 | `pitwall [pane] [--cwd DIR]` | Runs the live screen. |
 | `pitwall snapshot [--cwd DIR]` | Prints the same telemetry as plain text. |
-| `pitwall snapshot [--cwd DIR] --json` | Prints the telemetry as one JSON object, which the Herdr app mod draws. `session` is `null` when the folder has no session. |
+| `pitwall snapshot [--cwd DIR] --json` | Prints the telemetry as one JSON object, which the Herdr app mod draws. `session` is `null` when the folder has no session. `crew`, `crew_totals`, and `crew_output_per_minute` describe the subagents, and `grand_totals` adds them to the main session. The other fields describe the main session only. |
 | `pitwall open` | Opens the pane beside the focused herdr pane. The plugin action runs it. |
 
 Without `--cwd`, pitwall uses `$PITWALL_CWD`, then the cwd of the focused herdr pane, then the current directory.
