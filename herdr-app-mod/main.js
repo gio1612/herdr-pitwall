@@ -15,8 +15,11 @@ const GREEN = "#00d664";
 const YELLOW = "#ffd600";
 const TRACE = "#00c8dc";
 const HARD = "#f0f0f0";
+// The crew's share of the telemetry.
+const PAPAYA = "#ff8700";
 
 const TOWER_ROWS = 10;
+const CREW_ROWS = 6;
 
 // The feed is one of:
 //   { kind: "wait" }             before pitwall first answers
@@ -32,8 +35,8 @@ function read({ code, stdout, stderr }) {
     return { kind: "error", message: `pitwall printed something other than JSON: ${e.message}` };
   }
   if (data?.session === null) return { kind: "no_session" };
-  const whole = data?.session && data.car_state && data.context && data.totals
-    && [data.output_per_minute, data.tools, data.radio].every(Array.isArray);
+  const whole = data?.session && data.car_state && data.context && data.totals && data.crew_totals && data.grand_totals
+    && [data.output_per_minute, data.tools, data.radio, data.crew, data.crew_output_per_minute].every(Array.isArray);
   return whole ? { kind: "live", data } : { kind: "error", message: "pitwall's JSON lacks fields; rebuild pitwall" };
 }
 
@@ -91,6 +94,27 @@ const RADIO = {
   in_flight: { label: "RUN", color: YELLOW },
   dnf: { label: "DNF", color: null },
 };
+
+// What a crew member is called: what it was asked to do, else its type.
+const crewLabel = (c) => c.description || c.agent_type || c.id;
+
+// Every model id starts with "claude-", which the row cannot spare.
+function crewModel(c) {
+  const model = c.model?.replace(/^claude-/, "");
+  return [model, c.effort].filter(Boolean).join("·") || "-";
+}
+
+// The hover over a crew row: the details the row has no room for.
+function crewTip(c) {
+  const tools = c.top_tools.map((tool) => `${toolLabel(tool.name)} ${tool.calls}`).join(", ");
+  return [
+    crewLabel(c),
+    [c.agent_type, crewModel(c)].filter(Boolean).join(" · "),
+    `${c.requests} requests · in ${tokens(c.totals.input)} · cache write ${tokens(c.totals.cache_write)} · context ${tokens(c.context_used)}`,
+    tools && `top tools: ${tools}`,
+    c.last_tool && `last tool: ${toolLabel(c.last_tool)}`,
+  ].filter(Boolean).join("\n");
+}
 
 export default class Pitwall extends View {
   init(_props, cx) {
@@ -159,11 +183,16 @@ export default class Pitwall extends View {
     const d = this.feed.data;
     // Height budget: header 75, gauges 53, telemetry 132 with its chart or 64
     // without, tower chrome 46, and four radio rows under their header 102.
+    // A crew adds 36 to telemetry for its output split, and its own section:
+    // chrome 46 and 34 a row.
     const chart = height >= 520;
-    const towerRows = Math.min(TOWER_ROWS, Math.floor((height - 75 - 53 - (chart ? 132 : 64) - 46 - 102) / 20));
+    const crewRows = Math.min(CREW_ROWS, d.crew.length);
+    const crew = crewRows > 0 ? 36 + 46 + crewRows * 34 : 0;
+    const towerRows = Math.min(TOWER_ROWS, Math.floor((height - 75 - 53 - (chart ? 132 : 64) - crew - 46 - 102) / 20));
     return root
       .child(this.gauges(t, num, d, width))
       .child(this.telemetry(t, num, d, width, chart))
+      .when(crewRows > 0, (el) => el.child(this.crew(t, num, d, width, crewRows)))
       .when(towerRows >= 3, (el) => el.child(this.tower(t, num, d, width, towerRows)))
       .child(this.radio(t, num, d, width));
   }
@@ -282,38 +311,106 @@ export default class Pitwall extends View {
 
   telemetry(t, num, d, width, chart) {
     const minutes = width >= 260 ? 60 : 30;
-    const series = d.output_per_minute.slice(-minutes);
-    const peak = Math.max(0, ...series);
+    const car = d.output_per_minute.slice(-minutes);
+    const crew = d.crew_output_per_minute.slice(-minutes);
+    const hasCrew = d.crew.length > 0;
+    const peak = Math.max(0, ...car.map((v, i) => v + crew[i]));
     const sum = d.totals;
+    const cell = ([label, value, color]) => v_flex().flex_1().min_w(0)
+      .child(div().whitespace_nowrap().text_size(9.5).text_color(t.dim).child(label))
+      .child(num(div().whitespace_nowrap().text_size(13).font_bold()).when(Boolean(color), (el) => el.text_color(color)).child(tokens(value)));
     const cells = [
       ["INPUT", sum.input],
       ["OUTPUT", sum.output],
       ["C.READ", sum.cache_read],
       ["C.WRITE", sum.cache_write],
       ["THINK", sum.thinking],
-    ].map(([label, value]) => v_flex().flex_1().min_w(0)
-      .child(div().whitespace_nowrap().text_size(9.5).text_color(t.dim).child(label))
-      .child(num(div().whitespace_nowrap().text_size(13).font_bold()).child(tokens(value))));
+    ].map(cell);
     // Five across, or three then two under them when narrow; empty cells keep the columns.
     const perRow = width >= 330 ? 5 : 3;
     const rows = [];
-    for (let i = 0; i < cells.length; i += perRow) {
-      const row = cells.slice(i, i + perRow);
-      while (row.length < perRow) row.push(div().flex_1());
-      rows.push(h_flex().children(row));
-    }
+    const row = (cells) => {
+      while (cells.length < perRow) cells.push(div().flex_1());
+      return h_flex().children(cells);
+    };
+    for (let i = 0; i < cells.length; i += perRow) rows.push(row(cells.slice(i, i + perRow)));
+    // The cells above are the car's; this row splits the output with the crew.
+    const split = row([
+      ["CAR OUT", sum.output, TRACE],
+      ["CREW OUT", d.crew_totals.output, PAPAYA],
+      ["TOTAL OUT", d.grand_totals.output, null],
+    ].map(cell));
     const H = 46;
+    // One bar a minute: the car's output with the crew's stacked on top.
+    const bar = (v, color, latest) => div().h(v > 0 ? Math.max(2, Math.round((v / peak) * H)) : 0).bg(latest ? color : color + "b0");
+    const swatch = (color, label) => h_flex().gap(4).items_center()
+      .child(div().size(7).rounded(1).bg(color)).child(div().child(label));
     return v_flex()
       .flex_none()
       .child(this.section(t, "TELEMETRY", `out tok/min · ${minutes}m · peak ${tokens(peak)}`))
       .when(chart, (el) => el
-        .child(h_flex().px(10).pt(8).h(H + 8).items_end().gap(1).children(series.map((v, i) => div()
-          .flex_1()
-          .h(v > 0 ? Math.max(2, Math.round((v / peak) * H)) : 1)
-          .bg(v > 0 ? (i === series.length - 1 ? TRACE : TRACE + "b0") : t.foreground + "26"))))
-        .child(h_flex().px(10).pt(2).justify_between().text_size(9.5).text_color(t.dim)
-          .child(div().child(`-${minutes}m`)).child(div().child("now"))))
-      .child(v_flex().px(10).pt(6).pb(8).gap(4).children(rows));
+        .child(h_flex().px(10).pt(8).h(H + 8).items_end().gap(1).children(car.map((v, i) => {
+          const latest = i === car.length - 1;
+          return v + crew[i] > 0
+            ? v_flex().flex_1().child(bar(crew[i], PAPAYA, latest)).child(bar(v, TRACE, latest))
+            : div().flex_1().h(1).bg(t.foreground + "26");
+        })))
+        .child(h_flex().px(10).pt(2).gap(10).items_center().text_size(9.5).text_color(t.dim)
+          .child(div().flex_1().child(`-${minutes}m`))
+          .when(hasCrew, (el) => el.child(swatch(TRACE, "car")).child(swatch(PAPAYA, "crew")))
+          .child(div().flex_1().text_right().child("now"))))
+      .child(v_flex().px(10).pt(6).pb(8).gap(4).children(rows)
+        .when(hasCrew, (el) => el.child(div().h(1).my(2).bg(t.border)).child(split)));
+  }
+
+  crew(t, num, d, width, maxRows) {
+    // Columns go as the pane narrows, calls first, then cache reads, then the
+    // clock, so the agent keeps about 110 units.
+    const showCalls = width >= 380;
+    const showRead = width >= 340;
+    const showTime = width >= 290;
+    const running = d.crew.filter((c) => c.state === "running").length;
+    const n = d.crew.length;
+    const cell = (w, el) => el.flex_none().w(w).text_right().whitespace_nowrap();
+    const head = h_flex().h(18).px(10).gap(6).items_center().text_size(9.5).text_color(t.dim)
+      .child(div().flex_none().w(8))
+      .child(div().flex_1().min_w(0).truncate().child("AGENT"))
+      .child(cell(44, div()).child("OUT"))
+      .when(showRead, (el) => el.child(cell(46, div()).child("C.READ")))
+      .when(showCalls, (el) => el.child(cell(36, div()).child("CALLS")))
+      .child(cell(26, div()).child("ERR"))
+      .when(showTime, (el) => el.child(cell(54, div()).child("TIME")));
+    // The members that started last.
+    const shown = d.crew.slice(-maxRows);
+    const rows = shown.map((c, i) => {
+      const live = c.state === "running";
+      // Running pulses green; done is a dim dot; parked, unfinished but idle, a dim ring.
+      const light = div().flex_none().size(8).rounded(4)
+        .when(live, (el) => el.bg(GREEN).loop("opacity", { from: 0.15, to: 1, period: 1000 }))
+        .when(c.state === "done", (el) => el.bg(t.dim).opacity(0.6))
+        .when(c.state === "parked", (el) => el.border(1).border_color(t.dim));
+      const tools = c.top_tools.map((tool) => `${toolLabel(tool.name)} ${tool.calls}`).join(" · ");
+      return h_flex().id(`crew-${c.id}`).h(34).px(10).gap(6).items_center()
+        .tooltip(crewTip(c))
+        .when(i % 2 === 1, (el) => el.bg(t.foreground + "08"))
+        .child(light)
+        .child(v_flex().flex_1().min_w(0)
+          .child(div().truncate().font_semibold().text_color(live ? t.foreground : t.muted).child(crewLabel(c)))
+          .child(num(div().truncate().text_size(10).text_color(t.dim)).child([crewModel(c), tools].filter(Boolean).join(" · "))))
+        .child(num(cell(44, div())).font_bold().child(tokens(c.totals.output)))
+        .when(showRead, (el) => el.child(num(cell(46, div())).text_color(t.muted).child(tokens(c.totals.cache_read))))
+        .when(showCalls, (el) => el.child(num(cell(36, div())).child(String(c.tool_calls))))
+        .child(num(cell(26, div())).text_color(c.errors > 0 ? RED : t.dim).when(c.errors > 0, (el) => el.font_bold()).child(String(c.errors)))
+        .when(showTime, (el) => el.child(num(cell(54, div())).text_size(11.5).text_color(live ? YELLOW : t.dim).child(raceClock(c.clock_seconds))));
+    });
+    const hidden = n - shown.length;
+    return v_flex()
+      .flex_none()
+      .child(this.section(t, "PIT CREW", `${n} ${n === 1 ? "agent" : "agents"} · ${running} running`))
+      .child(head)
+      .when(hidden > 0, (el) => el.child(div().px(10).h(18).text_size(10.5).text_color(t.dim).child(`+${hidden} earlier`)))
+      .children(rows)
+      .child(div().h(6));
   }
 
   tower(t, num, d, width, maxRows) {
