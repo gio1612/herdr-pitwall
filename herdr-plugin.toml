@@ -1,0 +1,23 @@
+id = "pitwall"
+name = "Pitwall"
+version = "0.1.0"
+min_herdr_version = "0.9.0"
+description = "F1 pitwall telemetry for the Claude Code session in a project folder"
+platforms = ["linux", "macos"]
+
+[[build]]
+command = ["cargo", "build", "--release"]
+
+[[actions]]
+id = "open"
+title = "Open pitwall"
+contexts = ["workspace"]
+command = ["target/release/pitwall", "open"]
+
+# The open action passes --cwd, so the pane may not start in the plugin
+# folder: reach the binary through HERDR_PLUGIN_ROOT.
+[[panes]]
+id = "pitwall"
+title = "Pitwall"
+placement = "split"
+command = ["sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/target/release/pitwall\" pane"]
