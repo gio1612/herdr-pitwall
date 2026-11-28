@@ -39,15 +39,17 @@ Every file in the folder counts for the skill: `SKILL.md`, and also files such a
 
 ### Alarm thresholds
 
-The transcript does not record the model's context window, and no study fixes where the dumb zone starts. Each threshold has a default that an environment variable changes. The fuel thresholds must not decrease.
+The transcript does not record the model's context window, and no study fixes where the dumb zone starts. Each threshold has a default. The settings file `~/.config/pitwall/settings.json` (`$XDG_CONFIG_HOME/pitwall/` when set) changes it, and an environment variable overrides the file. The fuel thresholds must not decrease.
 
-| Variable | Default | Sets |
-| --- | --- | --- |
-| `PITWALL_CONTEXT_LIMIT` | `1000000` | The context window that `FUEL` drains from, for example `200000` for a 200k-context model. |
-| `PITWALL_NEAR_DUMB` | `150000` | Tokens where `FUEL` turns yellow with `NEAR DUMB`. |
-| `PITWALL_DUMB` | `200000` | Tokens where `FUEL` turns orange with `DUMB ZONE`. |
-| `PITWALL_DEEP_DUMB` | `500000` | Tokens where `FUEL` turns red with `DEEP DUMB`. |
-| `PITWALL_BURN_USD` | `1` | Dollars a cache rewrite must cost to raise the cache alarm. |
+Change them in the app mod's settings form (the gear in the header, see [Herdr app mod](#herdr-app-mod)) or with `pitwall settings set KEY=VALUE`. Token values take `k` and `M`, as in `150k` or `1M`. The file keeps only the values that differ from their default, so it disappears when every value is the default.
+
+| Key | Variable | Default | Sets |
+| --- | --- | --- | --- |
+| `context_limit` | `PITWALL_CONTEXT_LIMIT` | `1M` | The context window that `FUEL` drains from, for example `200k` for a 200k-context model. |
+| `near_dumb` | `PITWALL_NEAR_DUMB` | `150k` | Tokens where `FUEL` turns yellow with `NEAR DUMB`. |
+| `dumb` | `PITWALL_DUMB` | `200k` | Tokens where `FUEL` turns orange with `DUMB ZONE`. |
+| `deep_dumb` | `PITWALL_DEEP_DUMB` | `500k` | Tokens where `FUEL` turns red with `DEEP DUMB`. |
+| `burn_usd` | `PITWALL_BURN_USD` | `1` | Dollars a cache rewrite must cost to raise the cache alarm. |
 
 ### Driver statistics
 
@@ -138,7 +140,21 @@ The gauges have two layouts. A switch in the header's first row shows `RESUME` a
 
 A new pane starts on `RESUME` and then remembers the last pick, the same way it remembers the tabs.
 
-To start a pane on other lists, give it an `upper` prop (`crew` or `strategy`) or a `lower` prop (`tower` or `radio`). A `gauges` prop (`resume` or `detailed`) sets the layout. A prop wins over the remembered pick when the pane starts.
+The header shows the car's state as a coloured icon, and hovering it shows the state's name. A live state pulses.
+
+| Icon | Colour | State |
+| --- | --- | --- |
+| brain | green | `THINKING` |
+| wrench | yellow | `TOOL <name>` |
+| crew | papaya | `CREW AT WORK ×n` |
+| P sign | dim | `PARKED · <time> ago` |
+| moon | dim | `IDLE` |
+| spinner | dim | `CONNECTING` |
+| crossed-out signal | red | `NO SIGNAL` |
+
+The gear at the end of the header's first row opens `ALARM SETTINGS` in place of the telemetry, with one field per [alarm threshold](#alarm-thresholds). Each field shows its default, and a variable that overrides it shows in yellow. `SAVE` or Enter runs `pitwall settings set` with every field. pitwall checks them all and saves only when all pass, and the form shows its answer: green when saved, red with pitwall's reason when not. `DEFAULTS` fills in every default, and `SAVE` keeps them. `BACK` or the gear returns to the telemetry, which uses the new thresholds from its next poll.
+
+To start a pane on other lists, give it an `upper` prop (`crew` or `strategy`) or a `lower` prop (`tower` or `radio`). A `gauges` prop (`resume` or `detailed`) sets the layout, and `"settings": true` opens the settings form. A prop wins over the remembered pick when the pane starts.
 
 `mod.json` sets `"place": "none"`, so Herdr does not add the mod to a layout on its own.
 
@@ -150,6 +166,7 @@ To start a pane on other lists, give it an `upper` prop (`crew` or `strategy`) o
 | `pitwall snapshot [--cwd DIR]` | Prints the same telemetry as plain text. |
 | `pitwall snapshot [--cwd DIR] --json` | Prints the telemetry as one JSON object, which the Herdr app mod draws. `session` is `null` when the folder has no session. `crew`, `crew_totals`, and `crew_output_per_minute` describe the subagents, and `grand_totals` adds them to the main session. `skills` covers the main session and the subagents. `active_skill` is the skill of the main session's latest request while the main session runs, else `null`. `driver` holds `session` and `week`, each with `used_percentage`, `zone` (`clear`, `half`, `low`, or `limit`), `resets_at`, and `resets_in_seconds`, and `age_seconds` since the status line saved them. It is `null` without the file. `context.zone` is the `FUEL` alarm: `clear`, `near_dumb`, `dumb`, or `deep_dumb`, and each object in `crew` has the `zone` of its own context. `tyres` is the `TYRES` temperature: `warm`, `cool`, or `cold`, or `null` before any request. `cold_in_seconds` is the time until warm or cool tyres go cold, else `null`. `cache_rewrite_usd` is the price of writing the context to the cache again after it expires, or `null` for a model without a known price. `cache_alarm` is `at_risk`, `burning`, or `null`. The other fields describe the main session only. |
 | `pitwall open` | Opens the pane beside the focused herdr pane. The plugin action runs it. |
+| `pitwall settings [set KEY=VALUE...]` | Prints the [alarm thresholds](#alarm-thresholds) as JSON, after saving each `KEY=VALUE`. An empty `VALUE` goes back to the default. Each object in `fields` has `key`, `env`, `value` (from the file, else the default), `default`, and `env_value`, the variable's text when one overrides the file, else `null`. The app mod's settings form runs it. |
 | `pitwall statusline` | Runs as Claude Code's status line: saves the plan's usage limits for the driver rows and prints them. See [Driver statistics](#driver-statistics). |
 
 Without `--cwd`, pitwall uses `$PITWALL_CWD`, then the cwd of the focused herdr pane, then the current directory.

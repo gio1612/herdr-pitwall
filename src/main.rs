@@ -1,5 +1,6 @@
 mod driver;
 mod pricing;
+mod settings;
 mod snapshot;
 mod telemetry;
 mod transcript;
@@ -22,17 +23,21 @@ usage: pitwall [pane] [--cwd DIR]             live pitwall screen (q or Esc quit
        pitwall open                           herdr action: open the pane beside the focused pane
        pitwall statusline                     Claude Code status line: saves the plan's usage
                                               limits for the DRIVER rows, prints them
+       pitwall settings [set KEY=VALUE...]    the alarm thresholds as JSON, after saving
+                                              each KEY=VALUE (an empty VALUE is the default)
 
 Shows telemetry for the newest Claude Code session started in DIR.
 DIR defaults to $PITWALL_CWD, then the focused herdr pane's cwd, then the
 current directory.
 
-Alarm thresholds, in tokens unless named:
-  PITWALL_CONTEXT_LIMIT  the context window            (default 1000000)
-  PITWALL_NEAR_DUMB      FUEL turns yellow, NEAR DUMB   (default 150000)
-  PITWALL_DUMB           FUEL turns orange, DUMB ZONE   (default 200000)
-  PITWALL_DEEP_DUMB      FUEL turns red, DEEP DUMB      (default 500000)
-  PITWALL_BURN_USD       dollars a cache rewrite must cost to raise BURNING (default 1)";
+Alarm thresholds, in tokens unless named. Each comes from its variable, else
+~/.config/pitwall/settings.json, else its default. Tokens take k and M: 150k.
+  KEY            VARIABLE
+  context_limit  PITWALL_CONTEXT_LIMIT  the context window            (default 1M)
+  near_dumb      PITWALL_NEAR_DUMB      FUEL turns yellow, NEAR DUMB   (default 150k)
+  dumb           PITWALL_DUMB           FUEL turns orange, DUMB ZONE   (default 200k)
+  deep_dumb      PITWALL_DEEP_DUMB      FUEL turns red, DEEP DUMB      (default 500k)
+  burn_usd       PITWALL_BURN_USD       dollars a cache rewrite must cost to raise BURNING (default 1)";
 
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -41,6 +46,8 @@ enum Command {
     Snapshot,
     Open,
     Help,
+    /// `settings`, with the `KEY=VALUE` assignments after `set`.
+    Settings(Vec<String>),
 }
 
 struct Args {
@@ -59,6 +66,17 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "snapshot" => Command::Snapshot,
             "open" => Command::Open,
             "-h" | "--help" | "help" => Command::Help,
+            // Everything after `settings set` is an assignment.
+            "settings" => {
+                let rest: Vec<String> = args.by_ref().collect();
+                match rest.split_first() {
+                    None => Command::Settings(Vec::new()),
+                    Some((set, assignments)) if set == "set" && !assignments.is_empty() => {
+                        Command::Settings(assignments.to_vec())
+                    }
+                    _ => return Err("settings takes `set KEY=VALUE...`".to_owned()),
+                }
+            }
             "--cwd" => {
                 cwd = Some(PathBuf::from(args.next().ok_or("--cwd needs a directory")?));
                 continue;
@@ -102,33 +120,6 @@ fn resolve_cwd(flag: Option<PathBuf>) -> Result<PathBuf, String> {
         .map_err(|e| format!("{}: {e}", dir.display()))
 }
 
-/// The alarm thresholds, each from its environment variable or its default.
-fn limits() -> Result<Limits, String> {
-    fn var<T: std::str::FromStr + PartialOrd + Default>(name: &str, default: T) -> Result<T, String> {
-        match std::env::var(name) {
-            Ok(raw) => raw
-                .trim()
-                .parse()
-                .ok()
-                .filter(|n| *n > T::default())
-                .ok_or(format!("{name} must be a positive number, got {raw:?}")),
-            Err(_) => Ok(default),
-        }
-    }
-    let d = Limits::default();
-    let limits = Limits {
-        context: var("PITWALL_CONTEXT_LIMIT", d.context)?,
-        near_dumb: var("PITWALL_NEAR_DUMB", d.near_dumb)?,
-        dumb: var("PITWALL_DUMB", d.dumb)?,
-        deep_dumb: var("PITWALL_DEEP_DUMB", d.deep_dumb)?,
-        burn_usd: var("PITWALL_BURN_USD", d.burn_usd)?,
-    };
-    if !(limits.near_dumb <= limits.dumb && limits.dumb <= limits.deep_dumb) {
-        return Err("PITWALL_NEAR_DUMB, PITWALL_DUMB and PITWALL_DEEP_DUMB must not decrease".into());
-    }
-    Ok(limits)
-}
-
 fn main() -> ExitCode {
     // Claude Code runs the status line on every update; it must never fail.
     if std::env::args().nth(1).as_deref() == Some("statusline") {
@@ -149,9 +140,10 @@ fn run() -> Result<(), String> {
     let watch = || -> Result<(PathBuf, Tail, Limits), String> {
         let cwd = resolve_cwd(args.cwd.clone())?;
         let dir = transcript::project_dir(&cwd).ok_or("HOME is not set")?;
-        Ok((cwd, Tail::new(dir).with_cache(transcript::cache_dir()), limits()?))
+        Ok((cwd, Tail::new(dir).with_cache(transcript::cache_dir()), settings::limits()?))
     };
     match args.command {
+        Command::Settings(assignments) => settings::run(&assignments),
         Command::Help => {
             println!("{USAGE}");
             Ok(())
