@@ -6,11 +6,14 @@ import { v_flex, h_flex, Scrollbar, InputState, Input } from "gpui-base";
 import { exec, focused, panes, spaces, home, props, run, settings, theme } from "herdr";
 
 // Where the pitwall binary may be, first match wins: a clone at ~/<REPO>,
-// a clone that `herdr plugin install` made, `cargo install`, then the PATH.
+// the plugin's folder as herdr records it in plugins.json (a GitHub install
+// or a local link), `cargo install`, then the PATH.
 // Change REPO if you cloned the repository somewhere else.
 const REPO = "Projects/pitwall";
 const FIND_BIN = [
-  'for p in "$HOME/$1/target/release/pitwall" "$HOME"/.config/herdr/plugins/github/pitwall-*/target/release/pitwall "$HOME/.cargo/bin/pitwall"; do',
+  'conf="${XDG_CONFIG_HOME:-$HOME/.config}/herdr/plugins.json"',
+  "root=$([ -f \"$conf\" ] && awk '/\"plugin_id\": *\"pitwall\"/{f=1} f&&/\"plugin_root\"/{gsub(/.*\"plugin_root\": *\"|\",?$/,\"\"); print; exit}' \"$conf\")",
+  'for p in "$HOME/$1/target/release/pitwall" "${root:-/nonexistent}/target/release/pitwall" "$HOME/.cargo/bin/pitwall"; do',
   '  [ -x "$p" ] && { echo "$p"; exit 0; }',
   "done",
   "command -v pitwall || exit 1",

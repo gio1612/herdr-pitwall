@@ -9,11 +9,14 @@ The `herdr-app-mod/` folder holds the screen as a mod for the Herdr desktop app 
 2. Put the mod in the app's mods folder under the name `pitwall`. The mod loads its icons from `mods/pitwall/icons`, so the name matters.
 
 	```sh
-	# after herdr plugin install
-	ln -s ~/.config/herdr/plugins/github/pitwall-*/herdr-app-mod ~/.config/herdr-app/mods/pitwall
+	# after herdr plugin install: herdr records the plugin's folder in plugins.json
+	PITWALL_ROOT=$(awk '/"plugin_id": *"pitwall"/{f=1} f&&/"plugin_root"/{gsub(/.*"plugin_root": *"|",?$/,""); print; exit}' ~/.config/herdr/plugins.json)
+	ln -sfn "$PITWALL_ROOT/herdr-app-mod" ~/.config/herdr-app/mods/pitwall
 	# or from a clone
-	ln -s ~/Projects/pitwall/herdr-app-mod ~/.config/herdr-app/mods/pitwall
+	ln -sfn ~/Projects/pitwall/herdr-app-mod ~/.config/herdr-app/mods/pitwall
 	```
+
+	`herdr plugin update` moves the plugin to a new folder, so link it again after an update.
 
 	Herdr then writes its `jsconfig.json` and `gpui-kit.d.ts` into `herdr-app-mod/`, and `.gitignore` keeps them out of git. A copy (`cp -r`) works too, but then each update needs copying again.
 
@@ -32,7 +35,7 @@ The `herdr-app-mod/` folder holds the screen as a mod for the Herdr desktop app 
 When a mod copy starts, it looks for the binary once, and the first match wins:
 
 1. `~/<REPO>/target/release/pitwall`, with `REPO` set to `Projects/pitwall` at the top of `herdr-app-mod/main.js`. Change `REPO` if you cloned the repository somewhere else.
-2. `~/.config/herdr/plugins/github/pitwall-*/target/release/pitwall`, from `herdr plugin install`.
+2. `<plugin_root>/target/release/pitwall`, where `plugin_root` is the folder herdr records for the `pitwall` plugin in `~/.config/herdr/plugins.json` (`$XDG_CONFIG_HOME/herdr/` when set): a `herdr plugin install` or a `herdr plugin link`.
 3. `~/.cargo/bin/pitwall`, from `cargo install --path .`.
 4. `pitwall` on the `PATH`.
 

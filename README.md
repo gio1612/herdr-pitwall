@@ -70,16 +70,17 @@ Focus the pane where Claude Code runs and press the key. Press `q` or `Esc` in t
 
 ### Herdr desktop app
 
-The plugin's folder also holds the desktop app mod.
+The plugin's folder also holds the desktop app mod. herdr records that folder in `~/.config/herdr/plugins.json`.
 
 1. Link the mod under the name `pitwall`:
 
 	```sh
-	ln -s ~/.config/herdr/plugins/github/pitwall-*/herdr-app-mod ~/.config/herdr-app/mods/pitwall
+	PITWALL_ROOT=$(awk '/"plugin_id": *"pitwall"/{f=1} f&&/"plugin_root"/{gsub(/.*"plugin_root": *"|",?$/,""); print; exit}' ~/.config/herdr/plugins.json)
+	ln -sfn "$PITWALL_ROOT/herdr-app-mod" ~/.config/herdr-app/mods/pitwall
 	herdr-app check ~/.config/herdr-app/mods/pitwall
 	```
 
-	From a clone, link `~/Projects/pitwall/herdr-app-mod` instead.
+	`herdr plugin update` moves the plugin to a new folder, so run these lines again after an update. From a clone, link `~/Projects/pitwall/herdr-app-mod` instead.
 
 2. Bind a key in the `global` section of `~/.config/herdr-app/keys.json`:
 
@@ -89,7 +90,7 @@ The plugin's folder also holds the desktop app mod.
 
 3. Focus the pane where Claude Code runs and press the key. Pitwall opens to its right, a third of the width.
 
-The mod finds the binary in a clone at `~/Projects/pitwall`, in the herdr plugin's folder, in `~/.cargo/bin`, or on the `PATH`. [docs/herdr-app-mod.md](docs/herdr-app-mod.md) covers the layouts, the settings form, and the props a pane takes.
+The mod finds the binary in a clone at `~/Projects/pitwall`, in the herdr plugin's folder, in `~/.cargo/bin`, or on the `PATH`, so it needs no setting. [docs/herdr-app-mod.md](docs/herdr-app-mod.md) covers the layouts, the settings form, and the props a pane takes.
 
 ### Plan usage limits (optional)
 
@@ -99,7 +100,7 @@ Claude Code passes your plan's usage limits only to a status line command. To se
 "statusLine": { "type": "command", "command": "/path/to/pitwall statusline" }
 ```
 
-Use the binary's full path, such as `~/.config/herdr/plugins/github/pitwall-<id>/target/release/pitwall` (`ls -d ~/.config/herdr/plugins/github/pitwall-*` shows it). It prints `5h 34% · 7d 61%` as the status line and saves the numbers for Pitwall. See [docs/configuration.md](docs/configuration.md#driver-statistics).
+Use the binary's full path: `echo "$PITWALL_ROOT/target/release/pitwall"`, with `PITWALL_ROOT` set as in the mod's step 1, prints it. Update the path after `herdr plugin update`. It prints `5h 34% · 7d 61%` as the status line and saves the numbers for Pitwall. See [docs/configuration.md](docs/configuration.md#driver-statistics).
 
 ## Configure
 
