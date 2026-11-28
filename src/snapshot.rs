@@ -6,7 +6,8 @@ use std::path::Path;
 use chrono::{Local, SecondsFormat};
 use serde::Serialize;
 
-use crate::telemetry::{CallStatus, CarState, CrewMember, FuelZone, SkillStats, Team, TyreTemp};
+use crate::driver::{Driver, UsageZone, Window};
+use crate::telemetry::{CacheAlarm, CallStatus, CarState, CrewMember, FuelZone, Limits, SkillStats, Team, TyreTemp};
 use crate::transcript::{Ts, Usage};
 
 const MINUTES: usize = 60;
@@ -21,10 +22,18 @@ pub struct Snapshot<'a> {
     car_state: Car<'a>,
     laps: u32,
     clock_seconds: i64,
+    /// `null` until a `pitwall statusline` run saved the plan's limits.
+    driver: Option<DriverStats>,
     context: Context,
     /// Share of input-side tokens read from the cache, 0 to 1.
     cache_hit: Option<f64>,
     tyres: Option<&'static str>,
+    cold_in_seconds: Option<i64>,
+    /// Dollars the next request pays to write the context to the cache again
+    /// once it expired; `null` for a model without a known price.
+    cache_rewrite_usd: Option<f64>,
+    /// `at_risk` or `burning`, else `null`.
+    cache_alarm: Option<&'static str>,
     totals: Totals,
     /// Output tokens per minute for the last 60 minutes, oldest first.
     output_per_minute: Vec<u64>,
@@ -92,6 +101,39 @@ enum Car<'a> {
     Tool { tool: &'a str },
 }
 
+/// The plan's usage limits, account-wide.
+#[derive(Serialize)]
+struct DriverStats {
+    session: Option<WindowStats>,
+    week: Option<WindowStats>,
+    /// Seconds since a status line run saved the limits.
+    age_seconds: i64,
+}
+
+#[derive(Serialize)]
+struct WindowStats {
+    /// 0 to 100, and 0 once the window has reset.
+    used_percentage: f64,
+    /// `clear`, `half`, `low`, or `limit`.
+    zone: &'static str,
+    resets_at: String,
+    resets_in_seconds: i64,
+}
+
+fn driver_stats(d: &Driver, now: Ts) -> DriverStats {
+    let window = |w: &Window| WindowStats {
+        used_percentage: w.used_at(now),
+        zone: UsageZone::of(w.used_at(now)).name(),
+        resets_at: local(w.resets_at),
+        resets_in_seconds: (w.resets_at - now).num_seconds().max(0),
+    };
+    DriverStats {
+        session: d.session.as_ref().map(window),
+        week: d.week.as_ref().map(window),
+        age_seconds: (now - d.received_at).num_seconds().max(0),
+    }
+}
+
 #[derive(Serialize)]
 struct Context {
     used: u64,
@@ -134,6 +176,8 @@ struct Crew<'a> {
     requests: usize,
     totals: Totals,
     context_used: u64,
+    /// The FUEL zone of its own context, which is separate from the car's.
+    zone: &'static str,
     tool_calls: u32,
     errors: u32,
     /// Most calls first, at most three.
@@ -172,7 +216,13 @@ struct Radio<'a> {
     duration_ms: Option<i64>,
 }
 
-pub fn project<'a>(team: &'a Team, session: Option<&Path>, context_limit: u64, now: Ts) -> Snapshot<'a> {
+pub fn project<'a>(
+    team: &'a Team,
+    session: Option<&Path>,
+    driver: Option<&Driver>,
+    limits: &Limits,
+    now: Ts,
+) -> Snapshot<'a> {
     let t = &team.car;
     Snapshot {
         session: session.map(|path| Session {
@@ -188,13 +238,17 @@ pub fn project<'a>(team: &'a Team, session: Option<&Path>, context_limit: u64, n
         },
         laps: t.laps(),
         clock_seconds: t.clock_seconds(now),
+        driver: driver.map(|d| driver_stats(d, now)),
         context: Context {
             used: t.context_used(),
-            limit: context_limit,
-            zone: FuelZone::of(t.context_used()).name(),
+            limit: limits.context,
+            zone: FuelZone::of(t.context_used(), limits).name(),
         },
         cache_hit: t.cache_hit_rate(),
         tyres: t.tyre_temp(now).map(TyreTemp::name),
+        cold_in_seconds: t.cold_in_seconds(now),
+        cache_rewrite_usd: t.cache_rewrite_usd(),
+        cache_alarm: t.cache_alarm(now, limits).map(CacheAlarm::name),
         totals: t.totals().into(),
         output_per_minute: t.output_per_minute(now, MINUTES),
         tools: t
@@ -230,7 +284,7 @@ pub fn project<'a>(team: &'a Team, session: Option<&Path>, context_limit: u64, n
                 },
             })
             .collect(),
-        crew: team.crew().iter().map(|m| crew(m, now)).collect(),
+        crew: team.crew().iter().map(|m| crew(m, limits, now)).collect(),
         crew_totals: team.crew_totals().into(),
         grand_totals: team.grand_totals().into(),
         crew_output_per_minute: team.crew_output_per_minute(now, MINUTES),
@@ -270,7 +324,7 @@ fn skill<'a>(name: &'a str, s: &SkillStats, grand_output: u64) -> Skill<'a> {
     }
 }
 
-fn crew(m: &CrewMember, now: Ts) -> Crew<'_> {
+fn crew<'a>(m: &'a CrewMember, limits: &Limits, now: Ts) -> Crew<'a> {
     let t = &m.telemetry;
     let (tool_calls, errors) = t.tool_call_totals();
     Crew {
@@ -285,6 +339,7 @@ fn crew(m: &CrewMember, now: Ts) -> Crew<'_> {
         requests: t.request_count(),
         totals: t.totals().into(),
         context_used: t.context_used(),
+        zone: FuelZone::of(t.context_used(), limits).name(),
         tool_calls,
         errors,
         top_tools: t
@@ -319,7 +374,7 @@ mod tests {
     /// The JSON a reader gets, with radio and skill times moved to UTC so the
     /// test does not depend on the machine's zone.
     fn json_at(t: &Team, session: Option<&Path>, now: &str) -> Value {
-        let mut v = serde_json::to_value(project(t, session, 200_000, now.parse().unwrap())).unwrap();
+        let mut v = serde_json::to_value(project(t, session, None, &Limits { context: 200_000, ..Limits::default() }, now.parse().unwrap())).unwrap();
         let utc = |ts: &mut Value| {
             if let Some(local) = ts.as_str() {
                 let parsed = chrono::DateTime::parse_from_rfc3339(local).unwrap();
@@ -351,10 +406,17 @@ mod tests {
                 "car_state": { "kind": "thinking" },
                 "laps": 2,
                 "clock_seconds": 210,
+                "driver": null,
                 "context": { "used": 1704, "limit": 200000, "zone": "clear" },
                 "cache_hit": 2500.0 / 3214.0,
                 // 78% hit rate, 1.5 minutes after the latest request.
                 "tyres": "cool",
+                // No lifetime in the fixture: 5 minutes from the tool result
+                // req_2 answers, at 10:00:08.
+                "cold_in_seconds": 98,
+                // 1704 tokens x $4/M (Opus 5.5) x 1.25 (5-minute write).
+                "cache_rewrite_usd": 1704.0 / 1e6 * 4.0 * 1.25,
+                "cache_alarm": null,
                 "totals": totals,
                 "output_per_minute": per_minute,
                 "crew": [],
@@ -431,14 +493,14 @@ mod tests {
                     "id": "c3", "description": "Find the config", "agent_type": null,
                     "model": "claude-opus-5-5", "effort": null, "finished": false,
                     "state": "done", "clock_seconds": 3, "requests": 1,
-                    "totals": usage(2, 15, 1000, 0), "context_used": 1002,
+                    "totals": usage(2, 15, 1000, 0), "context_used": 1002, "zone": "clear",
                     "tool_calls": 0, "errors": 0, "top_tools": [], "last_tool": null,
                 },
                 {
                     "id": "a1", "description": "Review the diff", "agent_type": "pstack:poteto-agent",
                     "model": "opus", "effort": "xhigh", "finished": true,
                     "state": "done", "clock_seconds": 100, "requests": 3,
-                    "totals": usage(19, 400, 16_900, 1_300), "context_used": 6304,
+                    "totals": usage(19, 400, 16_900, 1_300), "context_used": 6304, "zone": "clear",
                     "tool_calls": 4, "errors": 1,
                     "top_tools": [{ "name": "Bash", "calls": 2 }, { "name": "Read", "calls": 1 }, { "name": "SubagentHandback", "calls": 1 }],
                     "last_tool": "SubagentHandback",
@@ -447,7 +509,7 @@ mod tests {
                     "id": "b2", "description": null, "agent_type": null,
                     "model": "claude-haiku-4-5", "effort": null, "finished": false,
                     "state": "running", "clock_seconds": 150, "requests": 1,
-                    "totals": usage(7, 30, 0, 900), "context_used": 907,
+                    "totals": usage(7, 30, 0, 900), "context_used": 907, "zone": "clear",
                     "tool_calls": 1, "errors": 0, "top_tools": [{ "name": "Grep", "calls": 1 }], "last_tool": "Grep",
                 },
             ])

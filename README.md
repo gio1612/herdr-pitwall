@@ -7,10 +7,10 @@ Pitwall is a [herdr](https://herdr.dev) plugin that shows live telemetry for the
 | Section | Shows |
 | --- | --- |
 | Header | Car state (`IDLE`, `THINKING`, or `TOOL <name>`), session title, model, laps (human prompts), and the session clock. While the car runs, `▶` names the skill of its latest request when the line has room. |
-| `FUEL` | Context left before the context limit, so a fresh session starts on a full tank and the bar drains as the context of the latest request fills. The percent is the context left, and the tokens are the context used over the limit. The colour and an alarm chip follow the tokens in the context, whatever the limit: green below 150k, yellow with `NEAR DUMB` from 150k, orange with `DUMB ZONE` from 200k, and red with a blinking `BURNING` from 500k. A narrow app mod pane shortens the chip to `~DUMB`, `DUMB`, or `BURN`. |
-| `TYRES` | Cache hit rate: cache reads over all input-side tokens. The bar, the percent, and a chip show the tyre temperature, with the colours of a tyre temperature display: `WARM` in green at 80% or more, `COOL` in yellow at 50% or more, and `COLD` in blue below 50%. The tyres are also `COLD` once the prompt cache has expired since the latest request. The cache lives 5 minutes or 1 hour after each request. Pitwall takes the lifetime from the latest request that wrote cache, from the `ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens` fields of its usage, and assumes 5 minutes before any request writes cache. |
+| `FUEL` | Context left before the context limit, so a fresh session starts on a full tank and the bar drains as the context of the latest request fills. The percent is the context left, and the tokens are the context used over the limit. The colour and an alarm chip follow the tokens in the context, whatever the limit, because a model gets worse as its context grows, not as its window fills: green below 150k, yellow with `NEAR DUMB` from 150k, orange with `DUMB ZONE` from 200k, and red with a blinking `DEEP DUMB` from 500k. A narrow app mod pane shortens the chip to `~DUMB`, `DUMB`, or `DEEP`. The thresholds are rules of thumb, so each can be set. See [Alarm thresholds](#alarm-thresholds). |
+| `TYRES` | Cache hit rate: cache reads over all input-side tokens. The bar, the percent, and a chip show the tyre temperature, with the colours of a tyre temperature display: `WARM` in green at 80% or more, `COOL` in yellow at 50% or more, and `COLD` in blue below 50%. The tyres are also `COLD` once the prompt cache has expired since the latest request. The cache lives 5 minutes or 1 hour from the start of each request. Pitwall takes the lifetime from the latest request that wrote cache, from the `ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens` fields of its usage, and assumes 5 minutes before any request writes cache. A request starts at the prompt or tool result it answers, because Claude Code writes a response's lines only as its blocks finish. While the tyres are warm or cool, a countdown such as `cold in 42m` shows when the cache expires, in whole minutes rounded down and in seconds in the last minute. A narrow app mod pane leaves it out.<br><br>The cache alarm prices what an expiry costs. Once the cache expires, the next request writes the whole context to the cache again, at 1.25 times the model's input price for a 5-minute cache and 2 times for a 1-hour one. When that rewrite costs $1 or more, the countdown turns red with the price in its last 5 minutes, as in `$4.80 in 3m`. After the expiry, a blinking `BURNING` chip replaces `COLD`, with `rewrite $4.80`. The prices are Anthropic's standard first-party rates in `src/pricing.rs`, without fast mode. A model missing from that table raises no cache alarm. |
 | `TELEMETRY` | Output tokens per minute, and session totals for input, output, cache read, cache write, and thinking tokens. The totals cover the main session, called the car. With subagents, the crew's output stacks on the per-minute bars in a second colour, and a `CAR` / `CREW` / `TOTAL` line splits the output total. |
-| `PIT CREW` | One row per subagent, in the order they started: a status light for running, done, or parked, its task, model and effort, output and cache-read tokens, tool calls, errors, and clock. The section shows only when the session has subagents. |
+| `PIT CREW` | One row per subagent, in the order they started: a status light for running, done, or parked, its task, model and effort, output tokens, its own context under `CTX`, cache-read tokens, tool calls, errors, and clock. Each subagent has its own context window, so `CTX` takes the colour of that agent's `FUEL` zone. The section shows only when the session has subagents. |
 | `STRATEGY` | One row per skill, most output first: the skill with its plugin as a dim tag, how it started, its requests, its output tokens, and its share of all output. A skill starts when the human types it (`typed`), the model calls it (`model`, with `✗` for failed calls), or an agent reads its files (`read`). A narrow pane names only the kinds that started the skill. The share bar splits into car and crew. `▶` marks the skill of the car's latest request while the car runs. The section shows only when a skill ran. |
 | `TIMING TOWER` | Tools ranked by calls, with errors and the last, average, and maximum duration. The last time is purple for the tool's best, green when it is no slower than average, and yellow when it is slower. `▶` marks a running tool. |
 | `TEAM RADIO` | The last 50 tool calls, newest first, with their target, status (`RUN`, `OK`, `ERR`, or `DNF`), and duration. |
@@ -37,7 +37,29 @@ Pitwall names the skill of a read from the file's path, the way Claude Code name
 
 Every file in the folder counts for the skill: `SKILL.md`, and also files such as `worker.md` or `playbooks/feature.md`. Each file counts once per transcript, so a second read of a file in the same transcript adds nothing. A read counts when the model makes the call, also when the call fails. A `Bash` command counts too when it names a skill's `.md` file by a literal absolute path, as in `cat /…/skills/unslop/SKILL.md | head -80`. A path built from a variable or a glob (`cat $K/$s/SKILL.md`) only resolves in the shell, so it does not count.
 
-The transcript does not record the model's context window. Pitwall assumes 1,000,000 tokens. Set `PITWALL_CONTEXT_LIMIT` to change it, for example to `200000` for a 200k-context model.
+### Alarm thresholds
+
+The transcript does not record the model's context window, and no study fixes where the dumb zone starts. Each threshold has a default that an environment variable changes. The fuel thresholds must not decrease.
+
+| Variable | Default | Sets |
+| --- | --- | --- |
+| `PITWALL_CONTEXT_LIMIT` | `1000000` | The context window that `FUEL` drains from, for example `200000` for a 200k-context model. |
+| `PITWALL_NEAR_DUMB` | `150000` | Tokens where `FUEL` turns yellow with `NEAR DUMB`. |
+| `PITWALL_DUMB` | `200000` | Tokens where `FUEL` turns orange with `DUMB ZONE`. |
+| `PITWALL_DEEP_DUMB` | `500000` | Tokens where `FUEL` turns red with `DEEP DUMB`. |
+| `PITWALL_BURN_USD` | `1` | Dollars a cache rewrite must cost to raise the cache alarm. |
+
+### Driver statistics
+
+The `SESSION` and `WEEK` rows show the Claude plan's usage limits: the share of the 5-hour session window and of the 7-day weekly window used, and when each resets. `SESSION` also counts down to its reset. The colour and an alarm chip follow the share used, in `FUEL`'s colours: green below 50%, yellow with `HALF USED` from 50%, orange with `RUNNING LOW` from 75%, and red with a blinking `LIMIT NEAR` from 90%. The limits belong to the account, so every pane shows the same numbers.
+
+Claude Code hands the limits only to a status line command. `pitwall statusline` reads them from its input (`rate_limits.five_hour` and `rate_limits.seven_day`), saves them to `$XDG_CACHE_HOME/pitwall/driver.json` or `~/.cache/pitwall/driver.json`, and prints `5h 34% · 7d 61%` as the status line. Set it in `~/.claude/settings.json`:
+
+```json
+"statusLine": { "type": "command", "command": "/path/to/pitwall/target/release/pitwall statusline" }
+```
+
+Without the file, the rows do not show. Claude Code sends the limits only for a Claude subscription, after the first response of a session. The numbers change only when a Claude Code session gets a response, so use on claude.ai or in another app shows up with the next one. Claude Code stops sending a window once its reset time passes, until a response brings the new one. `pitwall statusline` keeps the last window it saved, so the row stays with an empty bar, 0%, and `reset`. A window Pitwall has never seen also keeps its row, with an empty bar and `no data`.
 
 ## Install
 
@@ -75,7 +97,7 @@ The mod puts the four lists in two tabbed panels under `TELEMETRY`. The upper pa
 
 A title shows only when its list has rows, and `TEAM RADIO` always shows. Without subagents and skills, the upper panel is gone. The panels have fixed heights: the upper one is always as tall as 5 crew rows, whichever tab shows and however many rows it has, and only shrinks when the pane is too short to hold it. The lower panel takes the rest of the pane. Each table scrolls inside its panel and shows its own scrollbar when it has more rows than fit. `PIT CREW` lists the newest subagent first, so the running ones are at the top.
 
-The mod runs the binary at the path in the `PITWALL` constant at the top of `herdr-app-mod/main.js`. If the repository is not at `~/Projects/pitwall`, change that path first.
+The mod runs the binary at the path in the `PITWALL` constant at the top of `herdr-app-mod/main.js`. If the repository is not at `~/Projects/pitwall`, change that path first. The section icons are SVG files in `herdr-app-mod/icons/`, which the mod loads from `mods/pitwall/icons` in the app's folder, so install the mod under the name `pitwall`.
 
 1. Build the binary:
 
@@ -107,7 +129,16 @@ Focus the pane that runs Claude Code and press the key. The mod pane watches the
 
 To watch a fixed folder, give the pane a `cwd` prop: `"args": { "direction": "right", "mod": "pitwall", "props": { "cwd": "/path/to/project" } }`. Without the prop, a pane that restarts reads its folder again: after an app start, or after a change to the mod's files. It takes the focused terminal, or the agent terminal in the focused tab when a mod pane has focus.
 
-To start a pane on other lists, give it an `upper` prop (`crew` or `strategy`) or a `lower` prop (`tower` or `radio`). A prop wins over the remembered pick when the pane starts.
+The gauges have two layouts. A switch in the header's first row shows `RESUME` and `DETAILED`, and a click on the dim one changes the layout. A narrow pane shortens them to `R` and `D`.
+
+| Layout | Shows |
+| --- | --- |
+| `RESUME` | `FUEL` and `TYRES` as bars. The driver's limits go on the header's folder line, each with a small bar, the share used, and the time to the session's reset or the day of the week's. Hover for the full reset time. Below 360 units the small bars go. |
+| `DETAILED` | Every gauge as a tile with a large value, a bar, its chip, and one line of detail: `SESSION` and `WEEK` under `DRIVER`, `FUEL` and `TYRES` under `CAR`. Two tiles share a row, and a pane narrower than 300 units shows one. |
+
+A new pane starts on `RESUME` and then remembers the last pick, the same way it remembers the tabs.
+
+To start a pane on other lists, give it an `upper` prop (`crew` or `strategy`) or a `lower` prop (`tower` or `radio`). A `gauges` prop (`resume` or `detailed`) sets the layout. A prop wins over the remembered pick when the pane starts.
 
 `mod.json` sets `"place": "none"`, so Herdr does not add the mod to a layout on its own.
 
@@ -117,8 +148,9 @@ To start a pane on other lists, give it an `upper` prop (`crew` or `strategy`) o
 | --- | --- |
 | `pitwall [pane] [--cwd DIR]` | Runs the live screen. |
 | `pitwall snapshot [--cwd DIR]` | Prints the same telemetry as plain text. |
-| `pitwall snapshot [--cwd DIR] --json` | Prints the telemetry as one JSON object, which the Herdr app mod draws. `session` is `null` when the folder has no session. `crew`, `crew_totals`, and `crew_output_per_minute` describe the subagents, and `grand_totals` adds them to the main session. `skills` covers the main session and the subagents. `active_skill` is the skill of the main session's latest request while the main session runs, else `null`. `context.zone` is the `FUEL` alarm: `clear`, `caution` (150k or more), `dumb_zone` (200k or more), or `burning` (500k or more). `tyres` is the `TYRES` temperature: `warm`, `cool`, or `cold`, or `null` before any request. The other fields describe the main session only. |
+| `pitwall snapshot [--cwd DIR] --json` | Prints the telemetry as one JSON object, which the Herdr app mod draws. `session` is `null` when the folder has no session. `crew`, `crew_totals`, and `crew_output_per_minute` describe the subagents, and `grand_totals` adds them to the main session. `skills` covers the main session and the subagents. `active_skill` is the skill of the main session's latest request while the main session runs, else `null`. `driver` holds `session` and `week`, each with `used_percentage`, `zone` (`clear`, `half`, `low`, or `limit`), `resets_at`, and `resets_in_seconds`, and `age_seconds` since the status line saved them. It is `null` without the file. `context.zone` is the `FUEL` alarm: `clear`, `near_dumb`, `dumb`, or `deep_dumb`, and each object in `crew` has the `zone` of its own context. `tyres` is the `TYRES` temperature: `warm`, `cool`, or `cold`, or `null` before any request. `cold_in_seconds` is the time until warm or cool tyres go cold, else `null`. `cache_rewrite_usd` is the price of writing the context to the cache again after it expires, or `null` for a model without a known price. `cache_alarm` is `at_risk`, `burning`, or `null`. The other fields describe the main session only. |
 | `pitwall open` | Opens the pane beside the focused herdr pane. The plugin action runs it. |
+| `pitwall statusline` | Runs as Claude Code's status line: saves the plan's usage limits for the driver rows and prints them. See [Driver statistics](#driver-statistics). |
 
 Without `--cwd`, pitwall uses `$PITWALL_CWD`, then the cwd of the focused herdr pane, then the current directory.
 

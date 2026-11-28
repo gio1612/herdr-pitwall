@@ -9,18 +9,22 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Sparkline, Table};
 
+use crate::driver::{Driver, UsageZone, Window};
 use crate::telemetry::{
-    CallStatus, CarState, CrewMember, CrewState, FuelZone, SkillStats, Team, Telemetry, ToolStats, TyreTemp,
+    CacheAlarm, CallStatus, CarState, CrewMember, CrewState, FuelZone, Limits, SkillStats, Team, Telemetry, ToolStats,
+    TyreTemp,
 };
 use crate::transcript::Ts;
 
 pub struct View<'a> {
     pub team: &'a Team,
+    /// The plan's usage limits, from the latest status line run.
+    pub driver: Option<&'a Driver>,
     pub cwd: &'a Path,
     pub transcripts: &'a Path,
     pub session: Option<&'a Path>,
     pub error: Option<&'a str>,
-    pub context_limit: u64,
+    pub limits: Limits,
     pub now: Ts,
 }
 
@@ -69,7 +73,7 @@ pub fn render(frame: &mut Frame, view: &View) {
     let show_strategy = strategy_rows > 0 && show_tower;
     let mut constraints = vec![
         Constraint::Length(2),
-        Constraint::Length(2),
+        Constraint::Length(2 + driver_rows(view)),
         Constraint::Length(3 + spark_height + split_height(view.team)),
     ];
     if show_crew {
@@ -269,7 +273,7 @@ fn bar(width: u16, parts: &[(f64, Color)]) -> Vec<Span<'static>> {
 fn gauge_row(frame: &mut Frame, area: Rect, label: &str, ratio: f64, color: Color, readout: Vec<Span<'static>>) {
     let readout = Line::from(readout);
     let [name, track, value] = Layout::horizontal([
-        Constraint::Length(7),
+        Constraint::Length(9),
         Constraint::Min(0),
         Constraint::Length(readout.width() as u16 + 2),
     ])
@@ -279,28 +283,85 @@ fn gauge_row(frame: &mut Frame, area: Rect, label: &str, ratio: f64, color: Colo
     frame.render_widget(Paragraph::new(readout).alignment(Alignment::Right), value);
 }
 
-fn render_gauges(frame: &mut Frame, area: Rect, view: &View) {
-    let t = &view.team.car;
-    let [fuel, tyres] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
+/// Both plan windows once the driver file exists, session then week; a
+/// window the file has never had still gets its row, empty.
+fn driver_windows<'a>(view: &View<'a>) -> Vec<(&'static str, Option<&'a Window>)> {
+    let Some(d) = view.driver else { return Vec::new() };
+    vec![("SESSION", d.session.as_ref()), ("WEEK", d.week.as_ref())]
+}
 
-    let used = t.context_used();
-    // Fuel is the context left: a fresh session starts on a full tank.
-    let left = (1.0 - used as f64 / view.context_limit as f64).max(0.0);
-    let (fuel_color, alarm) = match FuelZone::of(used) {
-        FuelZone::Clear => (GREEN, None),
-        FuelZone::Caution => (YELLOW, Some("NEAR DUMB")),
-        FuelZone::DumbZone => (PAPAYA, Some("DUMB ZONE")),
-        FuelZone::Burning => (F1_RED, Some("BURNING")),
+fn driver_rows(view: &View) -> u16 {
+    driver_windows(view).len() as u16
+}
+
+/// The colour and alarm chip of a plan window's zone, in FUEL's colours.
+fn usage_look(zone: UsageZone) -> (Color, Option<&'static str>) {
+    match zone {
+        UsageZone::Clear => (GREEN, None),
+        UsageZone::Half => (YELLOW, Some("HALF USED")),
+        UsageZone::Low => (PAPAYA, Some("RUNNING LOW")),
+        UsageZone::Limit => (F1_RED, Some("LIMIT NEAR")),
+    }
+}
+
+/// One plan window: an alarm chip as it fills, the share used, and when it
+/// resets, with a countdown for the 5-hour session. Without data, or after
+/// the reset, the bar stays, empty.
+fn driver_row(frame: &mut Frame, area: Rect, label: &str, w: Option<&Window>, now: Ts) {
+    let Some(w) = w else {
+        let readout = vec![Span::styled(" --% no data", Style::new().fg(DIM))];
+        return gauge_row(frame, area, label, 0.0, DIM, readout);
+    };
+    let used = w.used_at(now);
+    let (color, alarm) = usage_look(UsageZone::of(used));
+    let at = w.resets_at.with_timezone(&Local);
+    let resets = if now >= w.resets_at {
+        "reset".to_owned()
+    } else if label == "SESSION" {
+        format!("resets {} ({})", at.format("%H:%M"), countdown_hm((w.resets_at - now).num_seconds()))
+    } else {
+        format!("resets {}", at.format("%a %H:%M"))
     };
     let mut readout = Vec::new();
     if let Some(alarm) = alarm {
-        let chip = Style::new().fg(BG).bg(fuel_color).bold();
-        let chip = if fuel_color == F1_RED { chip.add_modifier(Modifier::SLOW_BLINK) } else { chip };
-        readout.extend([Span::styled(format!(" {alarm} "), chip), Span::raw(" ")]);
+        readout.extend([chip(alarm, color), Span::raw(" ")]);
+    }
+    readout.extend([
+        Span::styled(format!("{used:>3.0}% "), Style::new().fg(color).bold()),
+        Span::styled(resets, Style::new().fg(DIM)),
+    ]);
+    gauge_row(frame, area, label, used / 100.0, color, readout);
+}
+
+/// A duration as `2h10m`, or `45m` under an hour.
+fn countdown_hm(seconds: i64) -> String {
+    let minutes = seconds / 60;
+    match minutes {
+        ..60 => format!("{minutes}m"),
+        _ => format!("{}h{:02}m", minutes / 60, minutes % 60),
+    }
+}
+
+fn render_gauges(frame: &mut Frame, area: Rect, view: &View) {
+    let t = &view.team.car;
+    let windows = driver_windows(view);
+    let rows = Layout::vertical(vec![Constraint::Length(1); windows.len() + 2]).split(area);
+    for (&(label, w), &row) in windows.iter().zip(rows.iter()) {
+        driver_row(frame, row, label, w, view.now);
+    }
+    let (fuel, tyres) = (rows[windows.len()], rows[windows.len() + 1]);
+
+    let used = t.context_used();
+    // Fuel is the context left: a fresh session starts on a full tank.
+    let left = (1.0 - used as f64 / view.limits.context as f64).max(0.0);
+    let (fuel_color, alarm) = fuel_look(FuelZone::of(used, &view.limits));
+    let mut readout = Vec::new();
+    if let Some(alarm) = alarm {
+        readout.extend([chip(alarm, fuel_color), Span::raw(" ")]);
     }
     readout.extend([
         Span::styled(format!("{:>3.0}% ", left * 100.0), Style::new().fg(fuel_color).bold()),
-        Span::styled(format!("{}/{} ctx", tokens(used), tokens(view.context_limit)), Style::new().fg(DIM)),
+        Span::styled(format!("{}/{} ctx", tokens(used), tokens(view.limits.context)), Style::new().fg(DIM)),
     ]);
     gauge_row(frame, fuel, "FUEL", left, fuel_color, readout);
 
@@ -312,14 +373,47 @@ fn render_gauges(frame: &mut Frame, area: Rect, view: &View) {
         Some(TyreTemp::Cold) => (Some("COLD"), COLD_BLUE),
         None => (None, DIM),
     };
+    let rewrite = t.cache_rewrite_usd().map(|usd| format!("${usd:.2}"));
+    let alarm = t.cache_alarm(view.now, &view.limits);
+    let note = match (alarm, t.cold_in_seconds(view.now)) {
+        (Some(CacheAlarm::Burning), _) => Span::styled(
+            format!("rewrite {}", rewrite.unwrap_or_default()),
+            Style::new().fg(F1_RED).bold(),
+        ),
+        (Some(CacheAlarm::AtRisk), Some(s)) => Span::styled(
+            format!("{} in {}", rewrite.unwrap_or_default(), countdown(s)),
+            Style::new().fg(F1_RED).bold(),
+        ),
+        (_, Some(s)) => Span::styled(format!("cold in {}", countdown(s)), Style::new().fg(DIM)),
+        (_, None) => Span::styled("cache hit", Style::new().fg(DIM)),
+    };
     let mut readout = vec![
         Span::styled(hit.map_or(" --% ".to_owned(), |h| format!("{:>3.0}% ", h * 100.0)), Style::new().fg(color).bold()),
-        Span::styled("cache hit", Style::new().fg(DIM)),
+        note,
     ];
-    if let Some(temp) = temp {
-        readout.extend([Span::raw(" "), Span::styled(format!(" {temp} "), Style::new().fg(BG).bg(color).bold())]);
+    match (alarm, temp) {
+        (Some(CacheAlarm::Burning), _) => readout.extend([Span::raw(" "), chip("BURNING", F1_RED)]),
+        (_, Some(temp)) => readout.extend([Span::raw(" "), chip(temp, color)]),
+        (_, None) => {}
     }
     gauge_row(frame, tyres, "TYRES", hit.unwrap_or(0.0), color, readout);
+}
+
+/// The colour and alarm chip of a FUEL zone.
+fn fuel_look(zone: FuelZone) -> (Color, Option<&'static str>) {
+    match zone {
+        FuelZone::Clear => (GREEN, None),
+        FuelZone::NearDumb => (YELLOW, Some("NEAR DUMB")),
+        FuelZone::Dumb => (PAPAYA, Some("DUMB ZONE")),
+        FuelZone::DeepDumb => (F1_RED, Some("DEEP DUMB")),
+    }
+}
+
+/// An alarm chip: dark text on its colour, blinking when red.
+fn chip(text: &str, color: Color) -> Span<'static> {
+    let style = Style::new().fg(BG).bg(color).bold();
+    let style = if color == F1_RED { style.add_modifier(Modifier::SLOW_BLINK) } else { style };
+    Span::styled(format!(" {text} "), style)
 }
 
 fn render_telemetry(frame: &mut Frame, area: Rect, view: &View, spark_height: u16) {
@@ -421,6 +515,9 @@ fn render_crew(frame: &mut Frame, area: Rect, view: &View) {
     }
     header.push("OUT");
     widths.push(Constraint::Length(6));
+    // Each agent's own context, coloured by its FUEL zone.
+    header.push("CTX");
+    widths.push(Constraint::Length(5));
     if medium {
         header.push("C.READ");
         widths.push(Constraint::Length(6));
@@ -459,6 +556,8 @@ fn render_crew(frame: &mut Frame, area: Rect, view: &View) {
             cells.push(Cell::from(Span::styled(model, Style::new().fg(TRACE))));
         }
         cells.push(right(tokens(usage.output), Style::new().fg(TEXT).bold()));
+        let ctx = m.telemetry.context_used();
+        cells.push(right(tokens(ctx), Style::new().fg(fuel_look(FuelZone::of(ctx, &view.limits)).0)));
         if medium {
             cells.push(right(tokens(usage.cache_read), Style::new().fg(DIM)));
         }
@@ -746,6 +845,14 @@ fn tokens(n: u64) -> String {
     }
 }
 
+/// Time left in whole minutes, rounded down, or seconds in the last minute.
+fn countdown(seconds: i64) -> String {
+    match seconds {
+        ..60 => format!("{seconds}s"),
+        _ => format!("{}m", seconds / 60),
+    }
+}
+
 fn lap_time(ms: i64) -> String {
     let secs = ms as f64 / 1000.0;
     match ms {
@@ -790,11 +897,12 @@ mod tests {
     fn view<'a>(team: &'a Team, session: Option<&'a Path>) -> View<'a> {
         View {
             team,
+            driver: None,
             cwd: Path::new("/repo"),
             transcripts: Path::new("/home/me/.claude/projects/-repo"),
             session,
             error: None,
-            context_limit: 200_000,
+            limits: Limits { context: 200_000, ..Limits::default() },
             now: "2026-01-01T10:03:30Z".parse().unwrap(),
         }
     }
@@ -812,8 +920,37 @@ mod tests {
     }
 
     #[test]
+    fn driver_rows_show_usage_and_resets() {
+        let t = session();
+        let now: Ts = "2026-01-01T10:03:30Z".parse().unwrap();
+        let window = |used, resets: &str| Some(Window { used_percentage: used, resets_at: resets.parse().unwrap() });
+        let driver = Driver {
+            received_at: now,
+            session: window(34.0, "2026-01-01T12:13:30Z"),
+            week: window(92.0, "2026-01-05T09:00:00Z"),
+        };
+        let mut v = view(&t, Some(Path::new("/s.jsonl")));
+        v.driver = Some(&driver);
+        let screen = draw(&v, 70, 40);
+        if std::env::var_os("PITWALL_PRINT").is_some() {
+            println!("{screen}");
+        }
+        let line = |label| screen.lines().find(|l| l.contains(label)).unwrap_or_else(|| panic!("no {label} in\n{screen}"));
+        assert!(line("SESSION").contains("34%") && line("SESSION").contains("(2h10m)"), "{}", line("SESSION"));
+        assert!(line("WEEK").contains("92%") && line("WEEK").contains("LIMIT NEAR"), "{}", line("WEEK"));
+        assert!(screen.contains("FUEL") && screen.contains("TYRES"));
+        // A window the file lacks keeps its row, empty.
+        let no_session = Driver { session: None, ..driver.clone() };
+        v.driver = Some(&no_session);
+        let screen = draw(&v, 70, 40);
+        assert!(screen.lines().any(|l| l.contains("SESSION") && l.contains("no data")), "{screen}");
+        // Without the file, the rows are gone.
+        assert!(!draw(&view(&t, Some(Path::new("/s.jsonl"))), 70, 40).contains("SESSION"));
+    }
+
+    #[test]
     fn fuel_raises_an_alarm_in_each_zone() {
-        for (cache_read, alarm) in [(100_000, None), (160_000, Some("NEAR DUMB")), (250_000, Some("DUMB ZONE")), (600_000, Some("BURNING"))] {
+        for (cache_read, alarm) in [(100_000, None), (160_000, Some("NEAR DUMB")), (250_000, Some("DUMB ZONE")), (600_000, Some("DEEP DUMB"))] {
             let line = format!(
                 r#"{{"type":"assistant","isSidechain":false,"timestamp":"2026-01-01T10:00:05.000Z","requestId":"req_1","message":{{"model":"claude-opus-5-5","usage":{{"input_tokens":0,"output_tokens":1,"cache_read_input_tokens":{cache_read},"cache_creation_input_tokens":0}},"content":[]}}}}"#
             );
@@ -822,7 +959,7 @@ mod tests {
                 team.car.apply(record);
             }
             let mut v = view(&team, Some(Path::new("/s.jsonl")));
-            v.context_limit = 1_000_000;
+            v.limits.context = 1_000_000;
             let screen = draw(&v, 70, 40);
             let fuel = screen.lines().find(|l| l.contains("FUEL")).unwrap();
             if std::env::var_os("PITWALL_PRINT").is_some() {

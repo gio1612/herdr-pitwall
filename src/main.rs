@@ -1,3 +1,5 @@
+mod driver;
+mod pricing;
 mod snapshot;
 mod telemetry;
 mod transcript;
@@ -9,7 +11,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use telemetry::{CarState, Team};
+use telemetry::{CarState, Limits, Team};
 use transcript::Tail;
 
 const USAGE: &str = "\
@@ -18,12 +20,20 @@ usage: pitwall [pane] [--cwd DIR]             live pitwall screen (q or Esc quit
                                               one JSON object (session null when the
                                               folder has none)
        pitwall open                           herdr action: open the pane beside the focused pane
+       pitwall statusline                     Claude Code status line: saves the plan's usage
+                                              limits for the DRIVER rows, prints them
 
 Shows telemetry for the newest Claude Code session started in DIR.
 DIR defaults to $PITWALL_CWD, then the focused herdr pane's cwd, then the
-current directory. $PITWALL_CONTEXT_LIMIT sets the context window (default 1000000).";
+current directory.
 
-const DEFAULT_CONTEXT_LIMIT: u64 = 1_000_000;
+Alarm thresholds, in tokens unless named:
+  PITWALL_CONTEXT_LIMIT  the context window            (default 1000000)
+  PITWALL_NEAR_DUMB      FUEL turns yellow, NEAR DUMB   (default 150000)
+  PITWALL_DUMB           FUEL turns orange, DUMB ZONE   (default 200000)
+  PITWALL_DEEP_DUMB      FUEL turns red, DEEP DUMB      (default 500000)
+  PITWALL_BURN_USD       dollars a cache rewrite must cost to raise BURNING (default 1)";
+
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 enum Command {
@@ -92,19 +102,39 @@ fn resolve_cwd(flag: Option<PathBuf>) -> Result<PathBuf, String> {
         .map_err(|e| format!("{}: {e}", dir.display()))
 }
 
-fn context_limit() -> Result<u64, String> {
-    match std::env::var("PITWALL_CONTEXT_LIMIT") {
-        Ok(raw) => raw
-            .trim()
-            .parse()
-            .ok()
-            .filter(|&n| n > 0)
-            .ok_or(format!("PITWALL_CONTEXT_LIMIT must be a positive integer, got {raw:?}")),
-        Err(_) => Ok(DEFAULT_CONTEXT_LIMIT),
+/// The alarm thresholds, each from its environment variable or its default.
+fn limits() -> Result<Limits, String> {
+    fn var<T: std::str::FromStr + PartialOrd + Default>(name: &str, default: T) -> Result<T, String> {
+        match std::env::var(name) {
+            Ok(raw) => raw
+                .trim()
+                .parse()
+                .ok()
+                .filter(|n| *n > T::default())
+                .ok_or(format!("{name} must be a positive number, got {raw:?}")),
+            Err(_) => Ok(default),
+        }
     }
+    let d = Limits::default();
+    let limits = Limits {
+        context: var("PITWALL_CONTEXT_LIMIT", d.context)?,
+        near_dumb: var("PITWALL_NEAR_DUMB", d.near_dumb)?,
+        dumb: var("PITWALL_DUMB", d.dumb)?,
+        deep_dumb: var("PITWALL_DEEP_DUMB", d.deep_dumb)?,
+        burn_usd: var("PITWALL_BURN_USD", d.burn_usd)?,
+    };
+    if !(limits.near_dumb <= limits.dumb && limits.dumb <= limits.deep_dumb) {
+        return Err("PITWALL_NEAR_DUMB, PITWALL_DUMB and PITWALL_DEEP_DUMB must not decrease".into());
+    }
+    Ok(limits)
 }
 
 fn main() -> ExitCode {
+    // Claude Code runs the status line on every update; it must never fail.
+    if std::env::args().nth(1).as_deref() == Some("statusline") {
+        driver::run_status_line();
+        return ExitCode::SUCCESS;
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -116,10 +146,10 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), String> {
     let args = parse_args(std::env::args().skip(1)).map_err(|e| format!("{e}\n\n{USAGE}"))?;
-    let watch = || -> Result<(PathBuf, Tail, u64), String> {
+    let watch = || -> Result<(PathBuf, Tail, Limits), String> {
         let cwd = resolve_cwd(args.cwd.clone())?;
         let dir = transcript::project_dir(&cwd).ok_or("HOME is not set")?;
-        Ok((cwd, Tail::new(dir).with_cache(transcript::cache_dir()), context_limit()?))
+        Ok((cwd, Tail::new(dir).with_cache(transcript::cache_dir()), limits()?))
     };
     match args.command {
         Command::Help => {
@@ -135,7 +165,8 @@ fn run() -> Result<(), String> {
             let mut team = Team::default();
             team.apply(poll);
             if args.json {
-                let out = snapshot::project(&team, tail.session(), limit, chrono::Utc::now());
+                let driver = driver::path().and_then(|p| driver::Driver::load(&p));
+                let out = snapshot::project(&team, tail.session(), driver.as_ref(), &limit, chrono::Utc::now());
                 println!("{}", serde_json::to_string(&out).map_err(|e| e.to_string())?);
                 Ok(())
             } else {
@@ -181,7 +212,7 @@ fn open_pane() -> Result<(), String> {
     }
 }
 
-fn pane(cwd: &Path, mut tail: Tail, limit: u64) -> io::Result<()> {
+fn pane(cwd: &Path, mut tail: Tail, limit: Limits) -> io::Result<()> {
     let mut terminal = ratatui::init();
     let mut team = Team::default();
     let result = loop {
@@ -192,13 +223,15 @@ fn pane(cwd: &Path, mut tail: Tail, limit: u64) -> io::Result<()> {
             }
             Err(e) => Some(format!("{}: {e}", tail.dir().display())),
         };
+        let driver = driver::path().and_then(|p| driver::Driver::load(&p));
         let view = ui::View {
             team: &team,
+            driver: driver.as_ref(),
             cwd,
             transcripts: tail.dir(),
             session: tail.session(),
             error: error.as_deref(),
-            context_limit: limit,
+            limits: limit,
             now: chrono::Utc::now(),
         };
         if let Err(e) = terminal.draw(|frame| ui::render(frame, &view)) {
@@ -228,7 +261,8 @@ fn quit_requested() -> io::Result<bool> {
     })
 }
 
-fn snapshot(cwd: &Path, tail: &Tail, team: &Team, limit: u64) -> Result<(), String> {
+fn snapshot(cwd: &Path, tail: &Tail, team: &Team, limits: Limits) -> Result<(), String> {
+    let limit = limits.context;
     let Some(session) = tail.session() else {
         return Err(format!(
             "no Claude Code session for {} in {}",

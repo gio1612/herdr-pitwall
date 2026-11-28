@@ -54,6 +54,14 @@ impl CacheTtl {
             Self::OneHour => 60,
         }
     }
+
+    /// A cache write's price over the base input price.
+    pub fn write_multiplier(self) -> f64 {
+        match self {
+            Self::FiveMinutes => 1.25,
+            Self::OneHour => 2.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

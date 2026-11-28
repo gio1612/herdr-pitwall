@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
+use crate::pricing;
 use crate::transcript::{CacheTtl, CrewMeta, Poll, Record, SkillStart, Ts, Usage};
 
 pub const RADIO_LEN: usize = 50;
@@ -9,26 +10,44 @@ pub const RADIO_LEN: usize = 50;
 /// An idle session this long after its last activity is parked.
 pub const PARKED_AFTER_MINUTES: i64 = 15;
 
-/// How costly the context fill of the latest request is, by absolute tokens:
-/// the model gets worse past 150k whatever its window, and past 500k every
-/// request burns tokens.
+/// The cache alarm warns this long before an expiry that would burn.
+pub const BURN_WARNING_SECONDS: i64 = 300;
+
+/// The thresholds the alarms use. Context rot follows the tokens in the
+/// context, not the window's size, so the fuel zones are absolute; none of
+/// the numbers is a measured limit, so each can be set.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Limits {
+    /// The context window.
+    pub context: u64,
+    pub near_dumb: u64,
+    pub dumb: u64,
+    pub deep_dumb: u64,
+    /// A cache rewrite that costs this many dollars or more burns tokens.
+    pub burn_usd: f64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { context: 1_000_000, near_dumb: 150_000, dumb: 200_000, deep_dumb: 500_000, burn_usd: 1.0 }
+    }
+}
+
+/// How deep into the dumb zone the context of the latest request is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FuelZone {
     Clear,
-    /// 150k or more: entering the dumb zone.
-    Caution,
-    /// 200k or more: in the dumb zone.
-    DumbZone,
-    /// 500k or more: burning tokens.
-    Burning,
+    NearDumb,
+    Dumb,
+    DeepDumb,
 }
 
 impl FuelZone {
-    pub fn of(context_used: u64) -> Self {
+    pub fn of(context_used: u64, limits: &Limits) -> Self {
         match context_used {
-            500_000.. => Self::Burning,
-            200_000.. => Self::DumbZone,
-            150_000.. => Self::Caution,
+            n if n >= limits.deep_dumb => Self::DeepDumb,
+            n if n >= limits.dumb => Self::Dumb,
+            n if n >= limits.near_dumb => Self::NearDumb,
             _ => Self::Clear,
         }
     }
@@ -37,8 +56,27 @@ impl FuelZone {
     pub fn name(self) -> &'static str {
         match self {
             Self::Clear => "clear",
-            Self::Caution => "caution",
-            Self::DumbZone => "dumb_zone",
+            Self::NearDumb => "near_dumb",
+            Self::Dumb => "dumb",
+            Self::DeepDumb => "deep_dumb",
+        }
+    }
+}
+
+/// The cost of letting a large prompt cache expire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheAlarm {
+    /// It expires within `BURN_WARNING_SECONDS`.
+    AtRisk,
+    /// It expired: the next request writes the whole context again.
+    Burning,
+}
+
+impl CacheAlarm {
+    /// The `snapshot --json` name, which the app mod draws.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AtRisk => "at_risk",
             Self::Burning => "burning",
         }
     }
@@ -171,7 +209,10 @@ impl SkillStats {
 }
 
 struct Request {
+    /// Its latest line: when the response finished.
     ts: Ts,
+    /// When the request was sent, which starts the cache lifetime.
+    started: Ts,
     usage: Usage,
     skill: Option<String>,
 }
@@ -202,6 +243,8 @@ pub struct Telemetry {
     in_turn: bool,
     /// The cache lifetime of the latest request that wrote cache.
     cache_ttl: Option<CacheTtl>,
+    /// The latest prompt or tool result, which the next request answers.
+    last_input_ts: Option<Ts>,
 }
 
 impl Telemetry {
@@ -221,7 +264,13 @@ impl Telemetry {
                 skill,
             } => {
                 self.cache_ttl = cache_ttl.or(self.cache_ttl);
-                self.requests.insert(request_id.clone(), Request { ts, usage, skill });
+                // Claude Code writes a response's lines as its blocks finish, so
+                // the request started at the input it answers: a prompt or a tool result.
+                let started = match self.requests.get(&request_id) {
+                    Some(seen) => seen.started,
+                    None => self.last_input_ts.filter(|&input| input <= ts).unwrap_or(ts),
+                };
+                self.requests.insert(request_id.clone(), Request { ts, started, usage, skill });
                 self.last_request = Some(request_id);
                 if model.is_some() {
                     self.model = model;
@@ -249,6 +298,7 @@ impl Telemetry {
             }
             Record::ToolResult { id, ts, is_error } => {
                 self.in_turn = true;
+                self.last_input_ts = Some(ts);
                 // A result whose call came before the transcript's first line.
                 let Some(call) = self.pending.remove(&id) else {
                     return;
@@ -271,7 +321,8 @@ impl Telemetry {
                     entry.duration_ms = Some(ms);
                 }
             }
-            Record::Lap { .. } => {
+            Record::Lap { ts } => {
+                self.last_input_ts = Some(ts);
                 self.laps += 1;
                 self.end_pending_calls();
                 self.in_turn = true;
@@ -355,9 +406,7 @@ impl Telemetry {
     /// The prompt cache as tyre temperature: cold once the cache has expired
     /// since the latest request, else by hit rate. `None` before any request.
     pub fn tyre_temp(&self, now: Ts) -> Option<TyreTemp> {
-        let latest = self.last_request.as_ref().and_then(|id| self.requests.get(id))?;
-        let ttl = self.cache_ttl.unwrap_or(CacheTtl::FiveMinutes);
-        if (now - latest.ts).num_minutes() >= ttl.minutes() {
+        if self.cache_left_seconds(now)? == 0 {
             return Some(TyreTemp::Cold);
         }
         Some(match self.cache_hit_rate() {
@@ -365,6 +414,44 @@ impl Telemetry {
             Some(h) if h >= 0.5 => TyreTemp::Cool,
             _ => TyreTemp::Cold,
         })
+    }
+
+    /// Seconds until the prompt cache expires, one lifetime after the latest
+    /// request started; 0 once it has. `None` before any request.
+    pub fn cache_left_seconds(&self, now: Ts) -> Option<i64> {
+        let latest = self.last_request.as_ref().and_then(|id| self.requests.get(id))?;
+        Some((self.ttl().minutes() * 60 - (now - latest.started).num_seconds()).max(0))
+    }
+
+    fn ttl(&self) -> CacheTtl {
+        self.cache_ttl.unwrap_or(CacheTtl::FiveMinutes)
+    }
+
+    /// What the next request pays to write the whole context to the cache
+    /// again, once it has expired. `None` for a model without a known price.
+    pub fn cache_rewrite_usd(&self) -> Option<f64> {
+        let used = self.context_used();
+        let per_mtok = pricing::input_usd_per_mtok(self.model.as_deref()?, used)?;
+        Some(used as f64 / 1e6 * per_mtok * self.ttl().write_multiplier())
+    }
+
+    /// Whether letting the cache expire costs at least `limits.burn_usd`:
+    /// burning once it has, at risk in its last `BURN_WARNING_SECONDS`.
+    pub fn cache_alarm(&self, now: Ts, limits: &Limits) -> Option<CacheAlarm> {
+        if self.cache_rewrite_usd()? < limits.burn_usd {
+            return None;
+        }
+        match self.cache_left_seconds(now)? {
+            0 => Some(CacheAlarm::Burning),
+            ..BURN_WARNING_SECONDS => Some(CacheAlarm::AtRisk),
+            _ => None,
+        }
+    }
+
+    /// Seconds until warm or cool tyres go cold; `None` when they are cold
+    /// or before any request.
+    pub fn cold_in_seconds(&self, now: Ts) -> Option<i64> {
+        self.cache_left_seconds(now).filter(|_| self.tyre_temp(now) != Some(TyreTemp::Cold))
     }
 
     /// Share of input-side tokens served from the prompt cache.
@@ -645,14 +732,43 @@ mod tests {
     fn fuel_zone_starts_at_each_threshold() {
         for (used, zone) in [
             (149_999, FuelZone::Clear),
-            (150_000, FuelZone::Caution),
-            (199_999, FuelZone::Caution),
-            (200_000, FuelZone::DumbZone),
-            (499_999, FuelZone::DumbZone),
-            (500_000, FuelZone::Burning),
+            (150_000, FuelZone::NearDumb),
+            (199_999, FuelZone::NearDumb),
+            (200_000, FuelZone::Dumb),
+            (499_999, FuelZone::Dumb),
+            (500_000, FuelZone::DeepDumb),
         ] {
-            assert_eq!(FuelZone::of(used), zone, "{used}");
+            assert_eq!(FuelZone::of(used, &Limits::default()), zone, "{used}");
         }
+    }
+
+    #[test]
+    fn the_cache_lifetime_starts_at_the_input_the_request_answers() {
+        // The prompt at 10:00:00; the response's lines finish at 10:02:00.
+        let t = fold(concat!(
+            r#"{"type":"user","isSidechain":false,"timestamp":"2026-01-01T10:00:00.000Z","message":{"role":"user","content":"go"}}"#,
+            "\n",
+            r#"{"type":"assistant","isSidechain":false,"timestamp":"2026-01-01T10:01:00.000Z","requestId":"r1","message":{"usage":{"input_tokens":0,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":10},"content":[]}}"#,
+            "\n",
+            r#"{"type":"assistant","isSidechain":false,"timestamp":"2026-01-01T10:02:00.000Z","requestId":"r1","message":{"usage":{"input_tokens":0,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":10},"content":[]}}"#,
+        ));
+        // A 5-minute cache from 10:00:00, not from 10:02:00.
+        assert_eq!(t.cache_left_seconds("2026-01-01T10:04:00Z".parse().unwrap()), Some(60));
+    }
+
+    #[test]
+    fn letting_a_large_cache_expire_burns() {
+        // 600k tokens of Opus 5.5 in a 1-hour cache: a rewrite costs 600k x $4/M x 2 = $4.80.
+        let t = fold(
+            r#"{"type":"assistant","isSidechain":false,"timestamp":"2026-01-01T10:00:00.000Z","requestId":"r1","message":{"model":"claude-opus-5-5","usage":{"input_tokens":0,"output_tokens":1,"cache_read_input_tokens":599000,"cache_creation_input_tokens":1000,"cache_creation":{"ephemeral_1h_input_tokens":1000}},"content":[]}}"#,
+        );
+        assert!((t.cache_rewrite_usd().unwrap() - 4.8).abs() < 1e-9);
+        let at = |time: &str| t.cache_alarm(format!("2026-01-01T{time}Z").parse().unwrap(), &Limits::default());
+        assert_eq!(at("10:55:00"), None);
+        assert_eq!(at("10:55:01"), Some(CacheAlarm::AtRisk));
+        assert_eq!(at("11:00:00"), Some(CacheAlarm::Burning));
+        let cheap = Limits { burn_usd: 5.0, ..Limits::default() };
+        assert_eq!(t.cache_alarm("2026-01-01T11:00:00Z".parse().unwrap(), &cheap), None);
     }
 
     #[test]
@@ -667,6 +783,9 @@ mod tests {
         let five = request(r#"{"ephemeral_5m_input_tokens":100,"ephemeral_1h_input_tokens":0}"#);
         assert_eq!(at(&five, "10:04:59"), Some(TyreTemp::Warm));
         assert_eq!(at(&five, "10:05:00"), Some(TyreTemp::Cold));
+        let cold_in = |t: &Telemetry, time: &str| t.cold_in_seconds(format!("2026-01-01T{time}Z").parse().unwrap());
+        assert_eq!(cold_in(&five, "10:03:00"), Some(120));
+        assert_eq!(cold_in(&five, "10:05:00"), None);
         let hour = request(r#"{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":100}"#);
         assert_eq!(at(&hour, "10:59:59"), Some(TyreTemp::Warm));
         assert_eq!(at(&hour, "11:00:00"), Some(TyreTemp::Cold));

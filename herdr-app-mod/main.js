@@ -1,12 +1,17 @@
 // Pitwall: F1 pitwall telemetry for the Claude Code session in one folder.
 // Every number comes from `pitwall snapshot --json`; this file only draws it.
 
-import { View, div } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar } from "gpui-base";
 import { exec, focused, panes, spaces, home, props, settings, theme } from "herdr";
 
 const PITWALL = "/home/gio1612/Projects/pitwall/target/release/pitwall";
 const POLL_MS = 1500;
+
+// The section icons, Lucide-style strokes in icons/, drawn in the text colour.
+// svg() reads paths against the app's folder, where the mod is mods/pitwall.
+const ICONS = "mods/pitwall/icons";
+const icon = (name, size) => svg(`${ICONS}/${name}.svg`).flex_none().size(size);
 
 // Timing-screen accents. Surfaces and text come from the theme.
 const RED = "#e10600";
@@ -31,10 +36,24 @@ const TYRE_TEMPS = {
 // pitwall sets the thresholds.
 const FUEL_ZONES = {
   clear: [GREEN, null],
-  caution: [YELLOW, "NEAR DUMB", "~DUMB", "#111111"],
-  dumb_zone: [PAPAYA, "DUMB ZONE", "DUMB", "#111111"],
-  burning: [RED, "BURNING", "BURN", "#ffffff"],
+  near_dumb: [YELLOW, "NEAR DUMB", "~DUMB", "#111111"],
+  dumb: [PAPAYA, "DUMB ZONE", "DUMB", "#111111"],
+  deep_dumb: [RED, "DEEP DUMB", "DEEP", "#ffffff"],
 };
+
+// The plan windows' colour, alarm chip, its narrow-pane text and ink per
+// `zone`, in FUEL's colours. pitwall sets the thresholds.
+const USAGE_ZONES = {
+  clear: [GREEN, null],
+  half: [YELLOW, "HALF USED", "HALF", "#111111"],
+  low: [PAPAYA, "RUNNING LOW", "LOW", "#111111"],
+  limit: [RED, "LIMIT NEAR", "LIMIT", "#ffffff"],
+};
+
+// A red alarm chip pulses.
+const chip = (color, ink, text) => div().flex_none().px(4).h(14).flex().items_center().rounded(2).bg(color)
+  .text_size(9).font_bold().whitespace_nowrap().text_color(ink).child(text)
+  .when(color === RED, (el) => el.loop("opacity", { from: 0.35, to: 1, period: 700 }));
 
 // The upper panel grows to this many rows of its tab, then scrolls. The lower
 // panel takes the height left, never less than LOWER_MIN: its header 22, a
@@ -49,8 +68,8 @@ const LOWER_MIN = 160;
 // The tab each panel shows until one is picked.
 const FIRST_TAB = { upper: "crew", lower: "radio" };
 
-// The picked tabs live in localStorage, which can throw (an unreadable or
-// full file); a pick that is lost costs one click.
+// The picked tabs and gauge layout live in localStorage, which can throw (an
+// unreadable or full file); a pick that is lost costs one click.
 function recall(panel) {
   try {
     return localStorage.getItem(`tab.${panel}`);
@@ -108,6 +127,13 @@ function lapTime(ms) {
   if (s < 3600) return `${Math.floor(s / 60)}m${pad2(s % 60)}s`;
   return `${Math.floor(s / 3600)}h${pad2(Math.floor(s / 60) % 60)}m`;
 }
+// A duration as 2h10m, or 45m under an hour.
+const hoursMinutes = (secs) => {
+  const m = Math.floor(secs / 60);
+  return m < 60 ? `${m}m` : `${Math.floor(m / 60)}h${pad2(m % 60)}m`;
+};
+// Time left in whole minutes, rounded down, or seconds in the last minute.
+const countdown = (secs) => (secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m`);
 const raceClock = (secs) => `${pad2(Math.floor(secs / 3600))}:${pad2(Math.floor(secs / 60) % 60)}:${pad2(secs % 60)}`;
 
 function since(minutes) {
@@ -182,6 +208,68 @@ function skillTip(s) {
   ].filter(Boolean).join("\n");
 }
 
+// The text after the TYRES percent: the cache rewrite's price when the cache
+// alarm is up, else the countdown to cold.
+function tyreNote(d) {
+  const usd = d.cache_rewrite_usd == null ? "" : `$${d.cache_rewrite_usd.toFixed(2)}`;
+  if (d.cache_alarm === "burning") return `rewrite ${usd}`;
+  if (d.cache_alarm === "at_risk") return `${usd} in ${countdown(d.cold_in_seconds)}`;
+  return d.cold_in_seconds == null ? "cache" : `cold in ${countdown(d.cold_in_seconds)}`;
+}
+
+// The gauge layouts: [key, title, title in a narrow pane].
+const GAUGE_MODES = [["resume", "RESUME", "R"], ["detailed", "DETAILED", "D"]];
+
+// Every gauge as data, which both layouts draw: the driver's plan windows
+// and the car's FUEL and TYRES.
+function gaugeModels(t, d) {
+  const window = (label, short, w, session) => {
+    // A window the driver file has never had keeps its gauge, empty.
+    if (!w) return { label, short, value: "--%", ratio: 0, color: t.dim, detail: "no data", brief: "--" };
+    const [color, alarm, alarmShort, alarmInk] = USAGE_ZONES[w.zone] ?? USAGE_ZONES.clear;
+    const at = new Date(w.resets_at);
+    const hm = `${pad2(at.getHours())}:${pad2(at.getMinutes())}`;
+    // The mod's runtime ignores toLocaleDateString's weekday option.
+    const day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][at.getDay()];
+    const reset = w.resets_in_seconds === 0;
+    return {
+      label, short,
+      value: `${Math.round(w.used_percentage)}%`,
+      ratio: w.used_percentage / 100,
+      color,
+      chip: alarm && { color, ink: alarmInk, text: alarm, short: alarmShort },
+      detail: reset ? "reset" : session ? `resets ${hm} · ${hoursMinutes(w.resets_in_seconds)}` : `resets ${day} ${hm}`,
+      brief: reset ? "reset" : session ? hoursMinutes(w.resets_in_seconds) : day,
+    };
+  };
+  const driver = d.driver
+    ? [window("SESSION", "5H", d.driver.session, true), window("WEEK", "7D", d.driver.week, false)]
+    : [];
+  // Fuel is the context left: a fresh session starts on a full tank.
+  const left = Math.max(0, 1 - d.context.used / d.context.limit);
+  const [fuel, alarm, alarmShort, alarmInk] = FUEL_ZONES[d.context.zone] ?? FUEL_ZONES.clear;
+  const [tyre, temp] = TYRE_TEMPS[d.tyres] ?? [t.dim, null];
+  const burning = d.cache_alarm === "burning";
+  const car = [
+    {
+      label: "FUEL", value: `${Math.round(left * 100)}%`, ratio: left, color: fuel,
+      chip: alarm && { color: fuel, ink: alarmInk, text: alarm, short: alarmShort },
+      detail: `${tokens(d.context.used)} / ${tokens(d.context.limit)} ctx`,
+    },
+    {
+      label: "TYRES", value: d.cache_hit == null ? "--%" : `${Math.round(d.cache_hit * 100)}%`,
+      ratio: d.cache_hit ?? 0, color: tyre,
+      chip: burning ? { color: RED, ink: "#ffffff", text: "BURNING", short: "BURN" }
+        : temp && { color: tyre, ink: "#111111", text: temp, short: temp },
+      detail: tyreNote(d), alert: d.cache_alarm != null,
+    },
+  ];
+  return { driver, car };
+}
+
+// `items` in rows of `n`.
+const chunks = (items, n) => Array.from({ length: Math.ceil(items.length / n) }, (_, i) => items.slice(i * n, i * n + n));
+
 // The hover over a crew row: the details the row has no room for.
 function crewTip(c) {
   const tools = c.top_tools.map((tool) => `${toolLabel(tool.name)} ${tool.calls}`).join(", ");
@@ -211,6 +299,9 @@ export default class Pitwall extends View {
       upper: p?.upper || recall("upper") || FIRST_TAB.upper,
       lower: p?.lower || recall("lower") || FIRST_TAB.lower,
     };
+    // A `gauges` prop (`resume` or `detailed`) sets the layout first, over the last pick.
+    const mode = p?.gauges || recall("gauges");
+    this.mode = GAUGE_MODES.some(([key]) => key === mode) ? mode : "resume";
     this.feed = { kind: "wait" };
     this.seen = null;
     this.busy = false;
@@ -344,7 +435,8 @@ export default class Pitwall extends View {
           .child(div().flex_none().size(8).rounded(4).bg(color)
             .when(live, (el) => el.loop("opacity", { from: 0.15, to: 1, period: 1000 })))
           .child(div().min_w(0).truncate().text_size(11.5).font_bold().text_color(color).child(label))
-          .when(Boolean(d) && !narrow, (el) => el.child(div().flex_1()).child(lap()).child(clock())),
+          .when(Boolean(d), (el) => el.child(div().flex_1()).child(this.modeSwitch(t, width < 360)))
+          .when(Boolean(d) && !narrow, (el) => el.child(lap()).child(clock())),
       )
       .when(Boolean(d) && narrow, (el) => el.child(h_flex().items_center().child(lap()).child(div().flex_1()).child(clock())))
       .when(Boolean(d), (el) => el.child(
@@ -359,9 +451,10 @@ export default class Pitwall extends View {
         .items_center()
         .child(num(div().flex_1().min_w(0).text_size(10.5).text_color(t.dim).overflow_hidden().whitespace_nowrap().text_ellipsis_start()).child(folder))
         // The skill the running car's latest request is credited to.
-        .when(Boolean(d?.active_skill) && !narrow, (el) => el.child(h_flex().flex_none().max_w(width * 0.5).gap(4).items_center()
+        .when(Boolean(d?.active_skill) && !narrow, (el) => el.child(h_flex().flex_none().max_w(width * 0.3).gap(4).items_center()
           .child(div().flex_none().text_size(8.5).text_color(YELLOW).child("▶"))
-          .child(div().min_w(0).truncate().text_size(10.5).font_semibold().child(skillLabel(d.active_skill)[0])))));
+          .child(div().min_w(0).truncate().text_size(10.5).font_semibold().child(skillLabel(d.active_skill)[0]))))
+        .when(Boolean(d?.driver) && this.mode === "resume", (el) => el.child(this.driverStrip(t, num, d, width))));
   }
 
   noSignal(t, num) {
@@ -401,6 +494,7 @@ export default class Pitwall extends View {
         .items_center()
         .text_color(head.on ? t.foreground : t.dim)
         .child(div().flex_none().w(3).h_full().when(head.on, (el) => el.bg(RED)))
+        .child(icon(head.key, 12).when(head.on, (el) => el.text_color(RED)))
         .child(div().min_w(0).truncate().text_size(11).font_bold().italic().child(head.title))
         .when(head.count != null, (el) => el.child(num(div().flex_none().text_size(10.5)).child(String(head.count))))
         .when(Boolean(head.pick), (el) => el
@@ -419,36 +513,80 @@ export default class Pitwall extends View {
 
   gauge(t, label, bar, readout, wide) {
     return h_flex().h(18).gap(8).items_center()
-      .child(div().flex_none().w(42).text_size(10.5).font_bold().text_color(t.muted).child(label))
+      .child(h_flex().flex_none().w(64).gap(5).items_center().text_color(t.muted)
+        .child(icon(label.toLowerCase(), 11))
+        .child(div().text_size(10.5).font_bold().child(label)))
       .child(bar)
       .child(h_flex().flex_none().w(wide ? 118 : 64).gap(6).items_center().justify_end().children(readout));
   }
 
+  // RESUME: the car's gauges as bars; the driver's limits sit in the header.
+  // DETAILED: every gauge as a tile, DRIVER above CAR, two to a row.
   gauges(t, num, d, width) {
-    // Fuel is the context left: a fresh session starts on a full tank.
-    const left = Math.max(0, 1 - d.context.used / d.context.limit);
-    const [fuel, alarm, alarmShort, alarmInk] = FUEL_ZONES[d.context.zone] ?? FUEL_ZONES.clear;
-    const hit = d.cache_hit;
-    const [tyre, temp] = TYRE_TEMPS[d.tyres] ?? [t.dim, null];
-    const wide = width >= 300;
-    return v_flex()
-      .flex_none()
-      .px(10)
-      .py(7)
-      .gap(3)
-      .child(this.gauge(t, "FUEL", this.bar(t, [[left, fuel]]), [
-        alarm ? div().flex_none().px(4).h(14).flex().items_center().rounded(2).bg(fuel)
-          .text_size(9).font_bold().whitespace_nowrap().text_color(alarmInk).child(wide ? alarm : alarmShort)
-          .when(fuel === RED, (el) => el.loop("opacity", { from: 0.35, to: 1, period: 700 })) : null,
-        num(div().text_size(12).font_bold().text_color(fuel)).child(`${Math.round(left * 100)}%`),
-        wide ? num(div().text_size(10.5).text_color(t.dim)).child(`${tokens(d.context.used)}/${tokens(d.context.limit)}`) : null,
-      ].filter(Boolean), wide))
-      .child(this.gauge(t, "TYRES", this.bar(t, [[hit ?? 0, tyre]]), [
-        temp ? div().flex_none().px(4).h(14).flex().items_center().rounded(2).bg(tyre)
-          .text_size(9).font_bold().whitespace_nowrap().text_color("#111111").child(temp) : null,
-        num(div().text_size(12).font_bold().text_color(tyre)).child(hit == null ? "--%" : `${Math.round(hit * 100)}%`),
-        wide ? div().text_size(10.5).text_color(t.dim).child("cache") : null,
-      ].filter(Boolean), wide));
+    const { driver, car } = gaugeModels(t, d);
+    if (this.mode === "resume") {
+      const wide = width >= 300;
+      return v_flex().flex_none().px(10).py(7).gap(3)
+        .children(car.map((g) => this.gauge(t, g.label, this.bar(t, [[g.ratio, g.color]]), [
+          g.chip ? chip(g.chip.color, g.chip.ink, wide ? g.chip.text : g.chip.short) : null,
+          num(div().text_size(12).font_bold().text_color(g.color)).child(g.value),
+          wide ? num(div().text_size(10.5).text_color(g.alert ? RED : t.dim)).whitespace_nowrap()
+            .when(g.alert, (el) => el.font_bold()).child(g.detail) : null,
+        ].filter(Boolean), wide)));
+    }
+    const columns = width >= 300 ? 2 : 1;
+    const group = (title, items) => v_flex().gap(4)
+      .child(h_flex().gap(5).items_center().text_color(t.dim)
+        .child(icon(title.toLowerCase(), 11))
+        .child(div().text_size(9).font_bold().child(title)))
+      .children(chunks(items, columns).map((row) => h_flex().gap(6).children(row.map((g) => this.tile(t, num, g)))));
+    return v_flex().flex_none().px(10).py(7).gap(6)
+      .when(driver.length > 0, (el) => el.child(group("DRIVER", driver)))
+      .child(group("CAR", car));
+  }
+
+  // One gauge as a tile: its name, chip and value, a bar, and one line of detail.
+  tile(t, num, g) {
+    return v_flex().flex_1().min_w(0).gap(4).px(8).py(6).rounded(4).bg(t.foreground + "08")
+      .child(h_flex().gap(6).items_center()
+        .child(icon(g.label.toLowerCase(), 12).text_color(g.color))
+        .child(div().flex_none().text_size(10.5).font_bold().text_color(t.muted).child(g.label))
+        .when(Boolean(g.chip), (el) => el.child(chip(g.chip.color, g.chip.ink, g.chip.text)))
+        .child(div().flex_1())
+        .child(num(div().flex_none().text_size(18).font_bold().text_color(g.color)).child(g.value)))
+      .child(this.bar(t, [[g.ratio, g.color]], 6))
+      .child(num(div().truncate().text_size(10.5).text_color(g.alert ? RED : t.dim))
+        .when(g.alert, (el) => el.font_bold()).child(g.detail));
+  }
+
+  // The driver's limits in RESUME, on the header's folder line: a small bar,
+  // the share used, and the time to the session reset or the week's day.
+  driverStrip(t, num, d, width) {
+    const { driver } = gaugeModels(t, d);
+    const bars = width >= 360;
+    return h_flex().flex_none().gap(10).items_center().children(driver.map((g) => h_flex().gap(4).items_center()
+      .tooltip(`${g.label}: ${g.value} used, ${g.detail}`)
+      .child(div().text_size(10).font_bold().text_color(t.dim).child(g.short))
+      .when(bars, (el) => el.child(div().w(34).child(this.bar(t, [[g.ratio, g.color]], 5))))
+      .child(num(div().text_size(11).font_bold().text_color(g.color)).child(g.value))
+      .child(num(div().text_size(10).text_color(t.dim)).whitespace_nowrap().child(g.brief))));
+  }
+
+  // RESUME and DETAILED, the shown one bright; a click on the other switches.
+  modeSwitch(t, narrow) {
+    return h_flex().flex_none().h(16).rounded(3).overflow_hidden().border(1).border_color(t.border)
+      .children(GAUGE_MODES.map(([key, title, short]) => div().id(`mode-${key}`).px(5).h_full().flex().items_center()
+        .text_size(9).font_bold()
+        .when(this.mode === key, (el) => el.bg(t.foreground + "1f").text_color(t.foreground))
+        .when(this.mode !== key, (el) => el.text_color(t.dim).cursor_pointer()
+          .on_click((_e, cx) => this.chooseMode(key, cx)))
+        .child(narrow ? short : title)));
+  }
+
+  chooseMode(key, cx) {
+    this.mode = key;
+    remember("gauges", key);
+    cx.notify();
   }
 
   telemetry(t, num, d, width, chart) {
@@ -526,14 +664,15 @@ export default class Pitwall extends View {
   crewRows(t, num, d, width) {
     // Columns go as the pane narrows, calls first, then cache reads, then the
     // clock, so the agent keeps about 110 units.
-    const showCalls = width >= 380;
-    const showRead = width >= 340;
-    const showTime = width >= 290;
+    const showCalls = width >= 426;
+    const showRead = width >= 386;
+    const showTime = width >= 336;
     const cell = (w, el) => el.flex_none().w(w).text_right().whitespace_nowrap();
     const head = h_flex().flex_none().h(18).px(10).gap(6).items_center().text_size(9.5).text_color(t.dim)
       .child(div().flex_none().w(8))
       .child(div().flex_1().min_w(0).truncate().child("AGENT"))
       .child(cell(44, div()).child("OUT"))
+      .child(cell(40, div()).child("CTX"))
       .when(showRead, (el) => el.child(cell(46, div()).child("C.READ")))
       .when(showCalls, (el) => el.child(cell(36, div()).child("CALLS")))
       .child(cell(26, div()).child("ERR"))
@@ -555,6 +694,9 @@ export default class Pitwall extends View {
           .child(div().truncate().font_semibold().text_color(live ? t.foreground : t.muted).child(crewLabel(c)))
           .child(num(div().truncate().text_size(10).text_color(t.dim)).child([crewModel(c), tools].filter(Boolean).join(" · "))))
         .child(num(cell(44, div())).font_bold().child(tokens(c.totals.output)))
+        // Its own context, coloured by its FUEL zone.
+        .child(num(cell(40, div())).text_color(c.zone === "clear" ? t.muted : FUEL_ZONES[c.zone]?.[0] ?? t.muted)
+          .child(tokens(c.context_used)))
         .when(showRead, (el) => el.child(num(cell(46, div())).text_color(t.muted).child(tokens(c.totals.cache_read))))
         .when(showCalls, (el) => el.child(num(cell(36, div())).child(String(c.tool_calls))))
         .child(num(cell(26, div())).text_color(c.errors > 0 ? RED : t.dim).when(c.errors > 0, (el) => el.font_bold()).child(String(c.errors)))
