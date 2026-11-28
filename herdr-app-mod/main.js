@@ -3,7 +3,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input } from "gpui-base";
-import { exec, focused, panes, spaces, home, props, settings, theme } from "herdr";
+import { exec, focused, panes, spaces, home, props, run, settings, theme } from "herdr";
 
 const PITWALL = "/home/gio1612/Projects/pitwall/target/release/pitwall";
 const POLL_MS = 1500;
@@ -126,6 +126,23 @@ function recall(panel) {
 function remember(panel, key) {
   try {
     localStorage.setItem(`tab.${panel}`, key);
+  } catch {}
+}
+
+// The panes already fitted to a third, so a restart (an app start, a saved
+// mod) leaves a pane that someone has since dragged alone.
+function fittedPanes() {
+  try {
+    return new Set(JSON.parse(localStorage.getItem("fitted") ?? "[]"));
+  } catch {
+    return new Set();
+  }
+}
+
+function rememberFitted(ids) {
+  try {
+    // The newest 50 are plenty: a pane id only matters while its pane lives.
+    localStorage.setItem("fitted", JSON.stringify([...ids].slice(-50)));
   } catch {}
 }
 
@@ -364,6 +381,9 @@ export default class Pitwall extends View {
     // A `gauges` prop (`resume` or `detailed`) sets the layout first, over the last pick.
     const mode = p?.gauges || recall("gauges");
     this.mode = GAUGE_MODES.some(([key]) => key === mode) ? mode : "resume";
+    // A `fit: "third"` prop, given by a right split, narrows the new pane from
+    // the split's half to a third, once; read with the first size report.
+    this.fit = p?.fit === "third";
     this.feed = { kind: "wait" };
     this.seen = null;
     this.busy = false;
@@ -433,6 +453,7 @@ export default class Pitwall extends View {
       .text_size(12)
       .on_size_change((size, cx) => {
         this.size = size;
+        if (this.fit) this.fitThird(size.width / (zoom || 1));
         cx.notify();
       })
       .child(this.header(t, num, width));
@@ -447,6 +468,22 @@ export default class Pitwall extends View {
       .child(this.telemetry(t, num, d, width, height >= 520))
       .when(upper.length > 0, (el) => el.child(this.panel(t, num, "upper", upper, width)))
       .child(this.panel(t, num, "lower", lower, width));
+  }
+
+  // A right split gives the new pane half of the terminal's width, w each.
+  // Moving this pane's left border right by w/3 leaves it 2w/3: a third of
+  // the 2w the two share. pane.resize takes element units, as `width` is.
+  fitThird(width) {
+    this.fit = false;
+    const f = focused();
+    const fitted = fittedPanes();
+    // The split leaves focus on the terminal, so this copy's pane is the
+    // pitwall pane in that tab that was never fitted. More than one: unsure, so none.
+    const mine = panes().filter((p) => p.mod === "pitwall" && p.tab === f?.tab && !fitted.has(p.pane));
+    if (mine.length !== 1 || width <= 0) return;
+    run("pane.resize", { direction: "right", pane: mine[0].pane, px: Math.round(width / 3) });
+    fitted.add(mine[0].pane);
+    rememberFitted(fitted);
   }
 
   choose(panel, key, cx) {

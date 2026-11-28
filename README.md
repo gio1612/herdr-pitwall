@@ -124,10 +124,10 @@ The mod runs the binary at the path in the `PITWALL` constant at the top of `her
 4. Bind a key in the `global` section of `~/.config/herdr-app/keys.json`:
 
 	```json
-	"ctrl-shift-m": { "command": "pane.split", "args": { "direction": "right", "mod": "pitwall" } }
+	"ctrl-shift-m": { "command": "pane.split", "args": { "direction": "right", "mod": "pitwall", "props": { "fit": "third" } } }
 	```
 
-Focus the pane that runs Claude Code and press the key. The mod pane watches the folder of the terminal that had focus when it opened. It keeps that folder when focus moves, also onto the mod pane itself.
+Focus the pane that runs Claude Code and press the key. A split gives each side half the width. With the `fit` prop set to `third`, the new pane moves its left border to leave itself a third of the width the two share. It does this once per pane, so it never undoes a border you dragged later, also not after an app start. The prop is for a right split only. Leave it out to keep the half. The mod pane watches the folder of the terminal that had focus when it opened. It keeps that folder when focus moves, also onto the mod pane itself.
 
 To watch a fixed folder, give the pane a `cwd` prop: `"args": { "direction": "right", "mod": "pitwall", "props": { "cwd": "/path/to/project" } }`. Without the prop, a pane that restarts reads its folder again: after an app start, or after a change to the mod's files. It takes the focused terminal, or the agent terminal in the focused tab when a mod pane has focus.
 
