@@ -775,7 +775,7 @@ mod tests {
 
     #[test]
     fn slug_replaces_everything_outside_alnum_and_dash() {
-        assert_eq!(slug(Path::new("/home/gio1612/.config")), "-home-gio1612--config");
+        assert_eq!(slug(Path::new("/home/me/.config")), "-home-me--config");
         assert_eq!(
             slug(Path::new("/a/IA - Premier Integrator")),
             "-a-IA---Premier-Integrator"
@@ -1074,7 +1074,7 @@ mod tests {
         let cases = [
             // The plugin cache, as Claude Code installs a plugin.
             ("/home/me/.claude/plugins/cache/cursor-plugins/pstack/0.15.48/skills/poteto-mode/SKILL.md", Some("pstack:poteto-mode")),
-            ("/home/me/.claude/plugins/cache/econ-ignition/econ/1.2.0/skills/ignition-resources/SKILL.md", Some("econ:ignition-resources")),
+            ("/home/me/.claude/plugins/cache/acme-tools/acme/1.2.0/skills/release-notes/SKILL.md", Some("acme:release-notes")),
             // Any file deep in the folder counts for the skill.
             ("/home/me/.claude/plugins/cache/cursor-plugins/pstack/0.15.48/skills/poteto-mode/playbooks/feature.md", Some("pstack:poteto-mode")),
             ("/home/me/.claude/plugins/cache/m/p/1.0/skills/pdf/references/forms/fields.md", Some("p:pdf")),

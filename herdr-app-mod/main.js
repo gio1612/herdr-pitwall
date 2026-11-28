@@ -5,7 +5,10 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input } from "gpui-base";
 import { exec, focused, panes, spaces, home, props, run, settings, theme } from "herdr";
 
-const PITWALL = "/home/gio1612/Projects/pitwall/target/release/pitwall";
+// The pitwall binary. Change the folder if the repository is not at
+// ~/Projects/pitwall, or point it at `~/.cargo/bin/pitwall` after `cargo install --path .`.
+const REPO = "Projects/pitwall";
+const pitwallBin = () => `${home()}/${REPO}/target/release/pitwall`;
 const POLL_MS = 1500;
 
 // The section icons, Lucide-style strokes in icons/, drawn in the text colour.
@@ -419,7 +422,7 @@ export default class Pitwall extends View {
       let seen;
       let feed;
       try {
-        const r = await exec(PITWALL, ["snapshot", "--cwd", this.dir, "--json"]);
+        const r = await exec(pitwallBin(), ["snapshot", "--cwd", this.dir, "--json"]);
         seen = `${r.code}\n${r.stdout}\n${r.stderr}`;
         feed = seen === this.seen ? null : read(r);
       } catch (e) {
@@ -793,7 +796,7 @@ export default class Pitwall extends View {
     cx.spawn(async (cx) => {
       let note;
       try {
-        const r = await exec(PITWALL, assignments.length > 0 ? ["settings", "set", ...assignments] : ["settings"]);
+        const r = await exec(pitwallBin(), assignments.length > 0 ? ["settings", "set", ...assignments] : ["settings"]);
         if (r.code !== 0) throw new Error(r.stderr.trim().replace(/^pitwall: /, "") || `pitwall exited with code ${r.code}`);
         this.report = JSON.parse(r.stdout);
         for (const f of this.report.fields) this.inputs[f.key]?.set_value(settingText(f.key, f.value));
