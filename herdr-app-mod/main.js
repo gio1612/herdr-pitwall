@@ -1,7 +1,7 @@
 // Pitwall: F1 pitwall telemetry for the Claude Code session in one folder.
 // Every number comes from `pitwall snapshot --json`; this file only draws it.
 
-import { View, div, svg } from "gpui-kit";
+import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input } from "gpui-base";
 import { exec, focused, panes, spaces, home, props, settings, theme } from "herdr";
 
@@ -523,9 +523,11 @@ export default class Pitwall extends View {
         h_flex()
           .gap(8)
           .items_center()
-          // Red is for alarms, so the brand is neutral.
-          .child(div().flex_none().px(6).h(18).flex().items_center().rounded(2).bg(t.foreground + "17")
-            .text_size(11).font_bold().italic().child("PITWALL"))
+          // Red is for alarms, so the brand is neutral. The mark, a gauge in
+          // FUEL's zone colours, is a full-colour image, not a tinted glyph.
+          .child(h_flex().flex_none().pl(2).pr(6).h(18).gap(5).items_center().rounded(2).bg(t.foreground + "17")
+            .child(image(`${ICONS}/mark.svg`).w(14).h(14).flex_none())
+            .child(div().text_size(11).font_bold().italic().child("PITWALL")))
           // The car's state in words where there is room; narrow, the icon and a tooltip.
           .child(h_flex().id("state").min_w(0).h(18).px(words ? 6 : 0).gap(5).items_center().rounded(3)
             .when(!words, (el) => el.flex_none().w(18).justify_center())
