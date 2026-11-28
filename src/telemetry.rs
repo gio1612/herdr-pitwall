@@ -2,12 +2,70 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
-use crate::transcript::{CrewMeta, Poll, Record, SkillStart, Ts, Usage};
+use crate::transcript::{CacheTtl, CrewMeta, Poll, Record, SkillStart, Ts, Usage};
 
 pub const RADIO_LEN: usize = 50;
 
 /// An idle session this long after its last activity is parked.
 pub const PARKED_AFTER_MINUTES: i64 = 15;
+
+/// How costly the context fill of the latest request is, by absolute tokens:
+/// the model gets worse past 150k whatever its window, and past 500k every
+/// request burns tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FuelZone {
+    Clear,
+    /// 150k or more: entering the dumb zone.
+    Caution,
+    /// 200k or more: in the dumb zone.
+    DumbZone,
+    /// 500k or more: burning tokens.
+    Burning,
+}
+
+impl FuelZone {
+    pub fn of(context_used: u64) -> Self {
+        match context_used {
+            500_000.. => Self::Burning,
+            200_000.. => Self::DumbZone,
+            150_000.. => Self::Caution,
+            _ => Self::Clear,
+        }
+    }
+
+    /// The `snapshot --json` name, which the app mod draws.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Clear => "clear",
+            Self::Caution => "caution",
+            Self::DumbZone => "dumb_zone",
+            Self::Burning => "burning",
+        }
+    }
+}
+
+/// The prompt cache as tyre temperature. Warm tyres grip, as a warm cache
+/// serves the prompt cheap and fast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TyreTemp {
+    /// Hit rate 80% or more.
+    Warm,
+    /// Hit rate 50% or more.
+    Cool,
+    /// Hit rate below 50%, or the cache expired since the latest request.
+    Cold,
+}
+
+impl TyreTemp {
+    /// The `snapshot --json` name, which the app mod draws.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Warm => "warm",
+            Self::Cool => "cool",
+            Self::Cold => "cold",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CarState<'a> {
@@ -142,6 +200,8 @@ pub struct Telemetry {
     title: Option<String>,
     /// Between a prompt and the response that ends its turn.
     in_turn: bool,
+    /// The cache lifetime of the latest request that wrote cache.
+    cache_ttl: Option<CacheTtl>,
 }
 
 impl Telemetry {
@@ -156,9 +216,11 @@ impl Telemetry {
                 ts,
                 model,
                 usage,
+                cache_ttl,
                 turn_ended,
                 skill,
             } => {
+                self.cache_ttl = cache_ttl.or(self.cache_ttl);
                 self.requests.insert(request_id.clone(), Request { ts, usage, skill });
                 self.last_request = Some(request_id);
                 if model.is_some() {
@@ -288,6 +350,21 @@ impl Telemetry {
             .as_ref()
             .and_then(|id| self.requests.get(id))
             .map_or(0, |r| r.usage.context())
+    }
+
+    /// The prompt cache as tyre temperature: cold once the cache has expired
+    /// since the latest request, else by hit rate. `None` before any request.
+    pub fn tyre_temp(&self, now: Ts) -> Option<TyreTemp> {
+        let latest = self.last_request.as_ref().and_then(|id| self.requests.get(id))?;
+        let ttl = self.cache_ttl.unwrap_or(CacheTtl::FiveMinutes);
+        if (now - latest.ts).num_minutes() >= ttl.minutes() {
+            return Some(TyreTemp::Cold);
+        }
+        Some(match self.cache_hit_rate() {
+            Some(h) if h >= 0.8 => TyreTemp::Warm,
+            Some(h) if h >= 0.5 => TyreTemp::Cool,
+            _ => TyreTemp::Cold,
+        })
     }
 
     /// Share of input-side tokens served from the prompt cache.
@@ -562,6 +639,38 @@ mod tests {
                 thinking: 120,
             }
         );
+    }
+
+    #[test]
+    fn fuel_zone_starts_at_each_threshold() {
+        for (used, zone) in [
+            (149_999, FuelZone::Clear),
+            (150_000, FuelZone::Caution),
+            (199_999, FuelZone::Caution),
+            (200_000, FuelZone::DumbZone),
+            (499_999, FuelZone::DumbZone),
+            (500_000, FuelZone::Burning),
+        ] {
+            assert_eq!(FuelZone::of(used), zone, "{used}");
+        }
+    }
+
+    #[test]
+    fn tyres_go_cold_when_the_cache_expires() {
+        // One request at 10:00 with a 90% hit rate, writing cache with the given lifetime.
+        let request = |cache_creation: &str| {
+            fold(&format!(
+                r#"{{"type":"assistant","isSidechain":false,"timestamp":"2026-01-01T10:00:00.000Z","requestId":"r1","message":{{"usage":{{"input_tokens":0,"output_tokens":1,"cache_read_input_tokens":900,"cache_creation_input_tokens":100,"cache_creation":{cache_creation}}},"content":[]}}}}"#
+            ))
+        };
+        let at = |t: &Telemetry, time: &str| t.tyre_temp(format!("2026-01-01T{time}Z").parse().unwrap());
+        let five = request(r#"{"ephemeral_5m_input_tokens":100,"ephemeral_1h_input_tokens":0}"#);
+        assert_eq!(at(&five, "10:04:59"), Some(TyreTemp::Warm));
+        assert_eq!(at(&five, "10:05:00"), Some(TyreTemp::Cold));
+        let hour = request(r#"{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":100}"#);
+        assert_eq!(at(&hour, "10:59:59"), Some(TyreTemp::Warm));
+        assert_eq!(at(&hour, "11:00:00"), Some(TyreTemp::Cold));
+        assert_eq!(at(&Telemetry::default(), "10:00:00"), None);
     }
 
     #[test]

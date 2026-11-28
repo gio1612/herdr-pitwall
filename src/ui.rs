@@ -5,11 +5,13 @@ use std::path::Path;
 use chrono::Local;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Sparkline, Table};
 
-use crate::telemetry::{CallStatus, CarState, CrewMember, CrewState, SkillStats, Team, Telemetry, ToolStats};
+use crate::telemetry::{
+    CallStatus, CarState, CrewMember, CrewState, FuelZone, SkillStats, Team, Telemetry, ToolStats, TyreTemp,
+};
 use crate::transcript::Ts;
 
 pub struct View<'a> {
@@ -32,8 +34,9 @@ const PURPLE: Color = Color::Rgb(178, 102, 255);
 const GREEN: Color = Color::Rgb(0, 214, 100);
 const YELLOW: Color = Color::Rgb(255, 214, 0);
 const TRACE: Color = Color::Rgb(0, 200, 220);
-const HARD_WHITE: Color = Color::Rgb(240, 240, 240);
-/// The crew's share of the telemetry.
+/// Cold tyres: a cold or expired prompt cache.
+const COLD_BLUE: Color = Color::Rgb(64, 150, 255);
+/// The crew's share of the telemetry, and the FUEL gauge in the dumb zone.
 const PAPAYA: Color = Color::Rgb(255, 135, 0);
 
 const TOWER_MAX_ROWS: usize = 8;
@@ -281,50 +284,42 @@ fn render_gauges(frame: &mut Frame, area: Rect, view: &View) {
     let [fuel, tyres] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
 
     let used = t.context_used();
-    let fill = used as f64 / view.context_limit as f64;
-    let fuel_color = match fill {
-        f if f >= 0.8 => F1_RED,
-        f if f >= 0.5 => YELLOW,
-        _ => GREEN,
+    // Fuel is the context left: a fresh session starts on a full tank.
+    let left = (1.0 - used as f64 / view.context_limit as f64).max(0.0);
+    let (fuel_color, alarm) = match FuelZone::of(used) {
+        FuelZone::Clear => (GREEN, None),
+        FuelZone::Caution => (YELLOW, Some("NEAR DUMB")),
+        FuelZone::DumbZone => (PAPAYA, Some("DUMB ZONE")),
+        FuelZone::Burning => (F1_RED, Some("BURNING")),
     };
-    gauge_row(
-        frame,
-        fuel,
-        "FUEL",
-        fill,
-        fuel_color,
-        vec![
-            Span::styled(format!("{:>3.0}% ", fill * 100.0), Style::new().fg(fuel_color).bold()),
-            Span::styled(
-                format!("{}/{} ctx", tokens(used), tokens(view.context_limit)),
-                Style::new().fg(DIM),
-            ),
-        ],
-    );
+    let mut readout = Vec::new();
+    if let Some(alarm) = alarm {
+        let chip = Style::new().fg(BG).bg(fuel_color).bold();
+        let chip = if fuel_color == F1_RED { chip.add_modifier(Modifier::SLOW_BLINK) } else { chip };
+        readout.extend([Span::styled(format!(" {alarm} "), chip), Span::raw(" ")]);
+    }
+    readout.extend([
+        Span::styled(format!("{:>3.0}% ", left * 100.0), Style::new().fg(fuel_color).bold()),
+        Span::styled(format!("{}/{} ctx", tokens(used), tokens(view.context_limit)), Style::new().fg(DIM)),
+    ]);
+    gauge_row(frame, fuel, "FUEL", left, fuel_color, readout);
 
     let hit = t.cache_hit_rate();
-    // Bar colour is health (a warm cache is good, so green); only the Pirelli
-    // compound tag keeps its tyre colour, soft being the fast tyre as a warm cache is.
-    let (compound, compound_color, health) = match hit {
-        Some(h) if h >= 0.8 => ("S", F1_RED, GREEN),
-        Some(h) if h >= 0.5 => ("M", YELLOW, YELLOW),
-        _ => ("H", HARD_WHITE, F1_RED),
+    // The colours of a tyre temperature display: green in the window, blue cold.
+    let (temp, color) = match t.tyre_temp(view.now) {
+        Some(TyreTemp::Warm) => (Some("WARM"), GREEN),
+        Some(TyreTemp::Cool) => (Some("COOL"), YELLOW),
+        Some(TyreTemp::Cold) => (Some("COLD"), COLD_BLUE),
+        None => (None, DIM),
     };
-    gauge_row(
-        frame,
-        tyres,
-        "TYRES",
-        hit.unwrap_or(0.0),
-        health,
-        vec![
-            Span::styled(
-                hit.map_or(" --% ".to_owned(), |h| format!("{:>3.0}% ", h * 100.0)),
-                Style::new().fg(health).bold(),
-            ),
-            Span::styled("cache hit ", Style::new().fg(DIM)),
-            Span::styled(format!("({compound})"), Style::new().fg(compound_color).bold()),
-        ],
-    );
+    let mut readout = vec![
+        Span::styled(hit.map_or(" --% ".to_owned(), |h| format!("{:>3.0}% ", h * 100.0)), Style::new().fg(color).bold()),
+        Span::styled("cache hit", Style::new().fg(DIM)),
+    ];
+    if let Some(temp) = temp {
+        readout.extend([Span::raw(" "), Span::styled(format!(" {temp} "), Style::new().fg(BG).bg(color).bold())]);
+    }
+    gauge_row(frame, tyres, "TYRES", hit.unwrap_or(0.0), color, readout);
 }
 
 fn render_telemetry(frame: &mut Frame, area: Rect, view: &View, spark_height: u16) {
@@ -813,6 +808,30 @@ mod tests {
         }
         for text in ["PITWALL", "LAP 2", "FUEL", "TYRES", "TELEMETRY", "TIMING TOWER", "TEAM RADIO", "Build release", "main.rs"] {
             assert!(screen.contains(text), "missing {text:?} in\n{screen}");
+        }
+    }
+
+    #[test]
+    fn fuel_raises_an_alarm_in_each_zone() {
+        for (cache_read, alarm) in [(100_000, None), (160_000, Some("NEAR DUMB")), (250_000, Some("DUMB ZONE")), (600_000, Some("BURNING"))] {
+            let line = format!(
+                r#"{{"type":"assistant","isSidechain":false,"timestamp":"2026-01-01T10:00:05.000Z","requestId":"req_1","message":{{"model":"claude-opus-5-5","usage":{{"input_tokens":0,"output_tokens":1,"cache_read_input_tokens":{cache_read},"cache_creation_input_tokens":0}},"content":[]}}}}"#
+            );
+            let mut team = Team::default();
+            for record in Parser::new(Source::Session).line(&line) {
+                team.car.apply(record);
+            }
+            let mut v = view(&team, Some(Path::new("/s.jsonl")));
+            v.context_limit = 1_000_000;
+            let screen = draw(&v, 70, 40);
+            let fuel = screen.lines().find(|l| l.contains("FUEL")).unwrap();
+            if std::env::var_os("PITWALL_PRINT").is_some() {
+                println!("{fuel}");
+            }
+            match alarm {
+                Some(alarm) => assert!(fuel.contains(alarm), "missing {alarm:?} in {fuel:?}"),
+                None => assert!(!fuel.contains("DUMB") && !fuel.contains("BURNING"), "{fuel:?}"),
+            }
         }
     }
 

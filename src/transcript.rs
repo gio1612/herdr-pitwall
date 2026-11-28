@@ -39,6 +39,23 @@ impl Usage {
     }
 }
 
+/// The lifetime of a prompt cache entry. Each request that reads the entry
+/// starts its lifetime again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CacheTtl {
+    FiveMinutes,
+    OneHour,
+}
+
+impl CacheTtl {
+    pub fn minutes(self) -> i64 {
+        match self {
+            Self::FiveMinutes => 5,
+            Self::OneHour => 60,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Record {
     /// One API response. Claude Code writes a response as one line per content
@@ -48,6 +65,8 @@ pub enum Record {
         ts: Ts,
         model: Option<String>,
         usage: Usage,
+        /// How long the prompt cache it wrote lives, when it wrote any.
+        cache_ttl: Option<CacheTtl>,
         turn_ended: bool,
         /// The skill Claude Code credits the request to.
         skill: Option<String>,
@@ -288,6 +307,13 @@ fn parse_assistant(v: &Value) -> Vec<Record> {
                 cache_read: count(&usage["cache_read_input_tokens"]),
                 cache_write: count(&usage["cache_creation_input_tokens"]),
                 thinking: count(&usage["output_tokens_details"]["thinking_tokens"]),
+            },
+            // A request writes one lifetime; the 1h one wins if both show.
+            cache_ttl: match &usage["cache_creation"] {
+                c if count(&c["ephemeral_1h_input_tokens"]) > 0 => Some(CacheTtl::OneHour),
+                c if count(&c["ephemeral_5m_input_tokens"]) > 0 => Some(CacheTtl::FiveMinutes),
+                _ if count(&usage["cache_creation_input_tokens"]) > 0 => Some(CacheTtl::FiveMinutes),
+                _ => None,
             },
             turn_ended: matches!(
                 message["stop_reason"].as_str(),
@@ -590,7 +616,7 @@ pub fn cache_dir() -> Option<PathBuf> {
 /// The shape of the cached records. Raise it whenever `Record` changes, so
 /// a file an older pitwall wrote is parsed again rather than misread. Files
 /// from before the version existed lack the field and fail to parse.
-const CACHE_VERSION: u32 = 4;
+const CACHE_VERSION: u32 = 5;
 
 #[derive(Serialize, Deserialize)]
 struct Cached {

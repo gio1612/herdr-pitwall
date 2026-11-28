@@ -14,9 +14,27 @@ const PURPLE = "#b266ff";
 const GREEN = "#00d664";
 const YELLOW = "#ffd600";
 const TRACE = "#00c8dc";
-const HARD = "#f0f0f0";
-// The crew's share of the telemetry.
+// Cold tyres: a cold or expired prompt cache.
+const COLD_BLUE = "#4096ff";
+// The crew's share of the telemetry, and the FUEL gauge in the dumb zone.
 const PAPAYA = "#ff8700";
+
+// TYRES colour and chip per `tyres`, as a tyre temperature display: green in
+// the window, blue cold. pitwall decides the temperature.
+const TYRE_TEMPS = {
+  warm: [GREEN, "WARM"],
+  cool: [YELLOW, "COOL"],
+  cold: [COLD_BLUE, "COLD"],
+};
+
+// FUEL colour, alarm chip, its narrow-pane text and ink per `context.zone`.
+// pitwall sets the thresholds.
+const FUEL_ZONES = {
+  clear: [GREEN, null],
+  caution: [YELLOW, "NEAR DUMB", "~DUMB", "#111111"],
+  dumb_zone: [PAPAYA, "DUMB ZONE", "DUMB", "#111111"],
+  burning: [RED, "BURNING", "BURN", "#ffffff"],
+};
 
 // The upper panel grows to this many rows of its tab, then scrolls. The lower
 // panel takes the height left, never less than LOWER_MIN: its header 22, a
@@ -407,29 +425,29 @@ export default class Pitwall extends View {
   }
 
   gauges(t, num, d, width) {
-    const fill = d.context.used / d.context.limit;
-    const fuel = fill >= 0.8 ? RED : fill >= 0.5 ? YELLOW : GREEN;
+    // Fuel is the context left: a fresh session starts on a full tank.
+    const left = Math.max(0, 1 - d.context.used / d.context.limit);
+    const [fuel, alarm, alarmShort, alarmInk] = FUEL_ZONES[d.context.zone] ?? FUEL_ZONES.clear;
     const hit = d.cache_hit;
-    // The bar shows health (a warm cache is good, so green); the chip is the
-    // tyre compound, soft being the fast tyre as a warm cache is.
-    const [compound, chip, ink, health] = hit == null || hit < 0.5
-      ? ["H", HARD, "#111111", RED]
-      : hit < 0.8 ? ["M", YELLOW, "#111111", YELLOW] : ["S", RED, "#ffffff", GREEN];
+    const [tyre, temp] = TYRE_TEMPS[d.tyres] ?? [t.dim, null];
     const wide = width >= 300;
     return v_flex()
       .flex_none()
       .px(10)
       .py(7)
       .gap(3)
-      .child(this.gauge(t, "FUEL", this.bar(t, [[fill, fuel]]), [
-        num(div().text_size(12).font_bold().text_color(fuel)).child(`${Math.round(fill * 100)}%`),
+      .child(this.gauge(t, "FUEL", this.bar(t, [[left, fuel]]), [
+        alarm ? div().flex_none().px(4).h(14).flex().items_center().rounded(2).bg(fuel)
+          .text_size(9).font_bold().whitespace_nowrap().text_color(alarmInk).child(wide ? alarm : alarmShort)
+          .when(fuel === RED, (el) => el.loop("opacity", { from: 0.35, to: 1, period: 700 })) : null,
+        num(div().text_size(12).font_bold().text_color(fuel)).child(`${Math.round(left * 100)}%`),
         wide ? num(div().text_size(10.5).text_color(t.dim)).child(`${tokens(d.context.used)}/${tokens(d.context.limit)}`) : null,
       ].filter(Boolean), wide))
-      .child(this.gauge(t, "TYRES", this.bar(t, [[hit ?? 0, health]]), [
-        num(div().text_size(12).font_bold().text_color(health)).child(hit == null ? "--%" : `${Math.round(hit * 100)}%`),
+      .child(this.gauge(t, "TYRES", this.bar(t, [[hit ?? 0, tyre]]), [
+        temp ? div().flex_none().px(4).h(14).flex().items_center().rounded(2).bg(tyre)
+          .text_size(9).font_bold().whitespace_nowrap().text_color("#111111").child(temp) : null,
+        num(div().text_size(12).font_bold().text_color(tyre)).child(hit == null ? "--%" : `${Math.round(hit * 100)}%`),
         wide ? div().text_size(10.5).text_color(t.dim).child("cache") : null,
-        div().flex_none().size(16).rounded(8).flex().items_center().justify_center().bg(chip)
-          .text_size(9.5).font_bold().text_color(ink).child(compound),
       ].filter(Boolean), wide));
   }
 

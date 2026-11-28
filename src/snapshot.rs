@@ -6,7 +6,7 @@ use std::path::Path;
 use chrono::{Local, SecondsFormat};
 use serde::Serialize;
 
-use crate::telemetry::{CallStatus, CarState, CrewMember, SkillStats, Team};
+use crate::telemetry::{CallStatus, CarState, CrewMember, FuelZone, SkillStats, Team, TyreTemp};
 use crate::transcript::{Ts, Usage};
 
 const MINUTES: usize = 60;
@@ -24,6 +24,7 @@ pub struct Snapshot<'a> {
     context: Context,
     /// Share of input-side tokens read from the cache, 0 to 1.
     cache_hit: Option<f64>,
+    tyres: Option<&'static str>,
     totals: Totals,
     /// Output tokens per minute for the last 60 minutes, oldest first.
     output_per_minute: Vec<u64>,
@@ -95,6 +96,7 @@ enum Car<'a> {
 struct Context {
     used: u64,
     limit: u64,
+    zone: &'static str,
 }
 
 #[derive(Serialize)]
@@ -189,8 +191,10 @@ pub fn project<'a>(team: &'a Team, session: Option<&Path>, context_limit: u64, n
         context: Context {
             used: t.context_used(),
             limit: context_limit,
+            zone: FuelZone::of(t.context_used()).name(),
         },
         cache_hit: t.cache_hit_rate(),
+        tyres: t.tyre_temp(now).map(TyreTemp::name),
         totals: t.totals().into(),
         output_per_minute: t.output_per_minute(now, MINUTES),
         tools: t
@@ -347,8 +351,10 @@ mod tests {
                 "car_state": { "kind": "thinking" },
                 "laps": 2,
                 "clock_seconds": 210,
-                "context": { "used": 1704, "limit": 200000 },
+                "context": { "used": 1704, "limit": 200000, "zone": "clear" },
                 "cache_hit": 2500.0 / 3214.0,
+                // 78% hit rate, 1.5 minutes after the latest request.
+                "tyres": "cool",
                 "totals": totals,
                 "output_per_minute": per_minute,
                 "crew": [],
