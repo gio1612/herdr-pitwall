@@ -9,6 +9,12 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/gio1612/herdr-pitwall/actions/workflows/ci.yml"><img src="https://github.com/gio1612/herdr-pitwall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
+  <a href="https://herdr.dev/plugins"><img src="https://img.shields.io/badge/herdr-plugin-00c8dc" alt="herdr plugin"></a>
+</p>
+
+<p align="center">
   <img src="docs/screenshot-resume.png" width="400" alt="Pitwall with the gauges as bars">
   &nbsp;
   <img src="docs/screenshot-detailed.png" width="400" alt="Pitwall with the gauges as tiles">
@@ -40,38 +46,17 @@ The agent is the car. Its subagents are the pit crew.
 
 Pitwall is a Rust binary that reads the transcripts, plus a screen that draws what it prints. It runs on Linux and macOS and needs [Rust](https://rustup.rs) to build.
 
+Install it as a herdr plugin. Herdr clones the repository and runs `cargo build --release`:
+
 ```sh
-git clone https://github.com/gio1612/herdr-pitwall.git ~/Projects/pitwall
-cd ~/Projects/pitwall
-cargo build --release
+herdr plugin install gio1612/herdr-pitwall
 ```
 
-### Herdr desktop app
-
-1. Install the mod under the name `pitwall`:
-
-	```sh
-	ln -s "$PWD/herdr-app-mod" ~/.config/herdr-app/mods/pitwall
-	herdr-app check ~/.config/herdr-app/mods/pitwall
-	```
-
-2. Bind a key in the `global` section of `~/.config/herdr-app/keys.json`:
-
-	```json
-	"ctrl-shift-m": { "command": "pane.split", "args": { "direction": "right", "mod": "pitwall", "props": { "fit": "third" } } }
-	```
-
-3. Focus the pane where Claude Code runs and press the key. Pitwall opens to its right, a third of the width.
-
-The mod runs the binary at `~/Projects/pitwall/target/release/pitwall`. If you cloned the repository somewhere else, change `REPO` at the top of `herdr-app-mod/main.js`. [docs/herdr-app-mod.md](docs/herdr-app-mod.md) covers the layouts, the settings form, and the props a pane takes.
+To work on Pitwall itself, clone it to `~/Projects/pitwall` instead, build it, and run `herdr plugin link ~/Projects/pitwall`.
 
 ### herdr terminal app
 
-```sh
-herdr plugin link ~/Projects/pitwall
-```
-
-Then bind the plugin action in `~/.config/herdr/config.toml`:
+Bind the plugin action in `~/.config/herdr/config.toml`:
 
 ```toml
 [[keys.command]]
@@ -83,15 +68,38 @@ description = "open pitwall"
 
 Focus the pane where Claude Code runs and press the key. Press `q` or `Esc` in the Pitwall pane to close it.
 
+### Herdr desktop app
+
+The plugin's folder also holds the desktop app mod.
+
+1. Link the mod under the name `pitwall`:
+
+	```sh
+	ln -s ~/.config/herdr/plugins/github/pitwall-*/herdr-app-mod ~/.config/herdr-app/mods/pitwall
+	herdr-app check ~/.config/herdr-app/mods/pitwall
+	```
+
+	From a clone, link `~/Projects/pitwall/herdr-app-mod` instead.
+
+2. Bind a key in the `global` section of `~/.config/herdr-app/keys.json`:
+
+	```json
+	"ctrl-shift-m": { "command": "pane.split", "args": { "direction": "right", "mod": "pitwall", "props": { "fit": "third" } } }
+	```
+
+3. Focus the pane where Claude Code runs and press the key. Pitwall opens to its right, a third of the width.
+
+The mod finds the binary in a clone at `~/Projects/pitwall`, in the herdr plugin's folder, in `~/.cargo/bin`, or on the `PATH`. [docs/herdr-app-mod.md](docs/herdr-app-mod.md) covers the layouts, the settings form, and the props a pane takes.
+
 ### Plan usage limits (optional)
 
 Claude Code passes your plan's usage limits only to a status line command. To see them in `DRIVER`, make Pitwall your status line in `~/.claude/settings.json`:
 
 ```json
-"statusLine": { "type": "command", "command": "/path/to/pitwall/target/release/pitwall statusline" }
+"statusLine": { "type": "command", "command": "/path/to/pitwall statusline" }
 ```
 
-It prints `5h 34% · 7d 61%` as the status line and saves the numbers for Pitwall. See [docs/configuration.md](docs/configuration.md#driver-statistics).
+Use the binary's full path, such as `~/.config/herdr/plugins/github/pitwall-<id>/target/release/pitwall` (`ls -d ~/.config/herdr/plugins/github/pitwall-*` shows it). It prints `5h 34% · 7d 61%` as the status line and saves the numbers for Pitwall. See [docs/configuration.md](docs/configuration.md#driver-statistics).
 
 ## Configure
 

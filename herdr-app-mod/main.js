@@ -5,10 +5,30 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input } from "gpui-base";
 import { exec, focused, panes, spaces, home, props, run, settings, theme } from "herdr";
 
-// The pitwall binary. Change the folder if the repository is not at
-// ~/Projects/pitwall, or point it at `~/.cargo/bin/pitwall` after `cargo install --path .`.
+// Where the pitwall binary may be, first match wins: a clone at ~/<REPO>,
+// a clone that `herdr plugin install` made, `cargo install`, then the PATH.
+// Change REPO if you cloned the repository somewhere else.
 const REPO = "Projects/pitwall";
-const pitwallBin = () => `${home()}/${REPO}/target/release/pitwall`;
+const FIND_BIN = [
+  'for p in "$HOME/$1/target/release/pitwall" "$HOME"/.config/herdr/plugins/github/pitwall-*/target/release/pitwall "$HOME/.cargo/bin/pitwall"; do',
+  '  [ -x "$p" ] && { echo "$p"; exit 0; }',
+  "done",
+  "command -v pitwall || exit 1",
+].join("\n");
+
+// The binary's path, found once per mod copy; null until found.
+let pitwallPath = null;
+
+async function pitwallBin() {
+  if (pitwallPath) return pitwallPath;
+  const r = await exec("/bin/sh", ["-c", FIND_BIN, "find-pitwall", REPO]);
+  const path = r.code === 0 ? r.stdout.trim().split("\n")[0] : "";
+  if (!path) {
+    throw new Error(`pitwall binary not found. Build it with \`cargo build --release\` in ~/${REPO}, or install the herdr plugin: herdr plugin install gio1612/herdr-pitwall`);
+  }
+  pitwallPath = path;
+  return path;
+}
 const POLL_MS = 1500;
 
 // The section icons, Lucide-style strokes in icons/, drawn in the text colour.
@@ -422,7 +442,7 @@ export default class Pitwall extends View {
       let seen;
       let feed;
       try {
-        const r = await exec(pitwallBin(), ["snapshot", "--cwd", this.dir, "--json"]);
+        const r = await exec(await pitwallBin(), ["snapshot", "--cwd", this.dir, "--json"]);
         seen = `${r.code}\n${r.stdout}\n${r.stderr}`;
         feed = seen === this.seen ? null : read(r);
       } catch (e) {
@@ -796,7 +816,7 @@ export default class Pitwall extends View {
     cx.spawn(async (cx) => {
       let note;
       try {
-        const r = await exec(pitwallBin(), assignments.length > 0 ? ["settings", "set", ...assignments] : ["settings"]);
+        const r = await exec(await pitwallBin(), assignments.length > 0 ? ["settings", "set", ...assignments] : ["settings"]);
         if (r.code !== 0) throw new Error(r.stderr.trim().replace(/^pitwall: /, "") || `pitwall exited with code ${r.code}`);
         this.report = JSON.parse(r.stdout);
         for (const f of this.report.fields) this.inputs[f.key]?.set_value(settingText(f.key, f.value));

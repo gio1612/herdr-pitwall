@@ -271,6 +271,20 @@ fn bar(width: u16, parts: &[(f64, Color)]) -> Vec<Span<'static>> {
 }
 
 fn gauge_row(frame: &mut Frame, area: Rect, label: &str, ratio: f64, color: Color, readout: Vec<Span<'static>>) {
+    ticked_gauge_row(frame, area, label, ratio, color, &[], readout);
+}
+
+/// A gauge with ticks at [(ratio, color)]: a dark line in the fill, or the
+/// tick's colour on the empty track.
+fn ticked_gauge_row(
+    frame: &mut Frame,
+    area: Rect,
+    label: &str,
+    ratio: f64,
+    color: Color,
+    ticks: &[(f64, Color)],
+    readout: Vec<Span<'static>>,
+) {
     let readout = Line::from(readout);
     let [name, track, value] = Layout::horizontal([
         Constraint::Length(9),
@@ -278,8 +292,16 @@ fn gauge_row(frame: &mut Frame, area: Rect, label: &str, ratio: f64, color: Colo
         Constraint::Length(readout.width() as u16 + 2),
     ])
     .areas(area);
+    let mut cells = bar(track.width, &[(ratio, color)]);
+    for &(at, tick) in ticks {
+        let Some(cell) = cells.get_mut(((at * f64::from(track.width)) as usize).min(usize::from(track.width).saturating_sub(1))) else {
+            continue;
+        };
+        let style = if at < ratio { Style::new().fg(BG).bg(color) } else { Style::new().fg(tick).bg(TRACK) };
+        *cell = Span::styled("▏", style);
+    }
     frame.render_widget(Paragraph::new(Span::styled(format!(" {label}"), Style::new().fg(DIM).bold())), name);
-    frame.render_widget(Paragraph::new(Line::from(bar(track.width, &[(ratio, color)]))), track);
+    frame.render_widget(Paragraph::new(Line::from(cells)), track);
     frame.render_widget(Paragraph::new(readout).alignment(Alignment::Right), value);
 }
 
@@ -359,11 +381,24 @@ fn render_gauges(frame: &mut Frame, area: Rect, view: &View) {
     if let Some(alarm) = alarm {
         readout.extend([chip(alarm, fuel_color), Span::raw(" ")]);
     }
+    // What to act on is the distance to the next zone, not the share of the window.
+    let l = &view.limits;
+    let zones = [(l.near_dumb, "~dumb", YELLOW), (l.dumb, "dumb", PAPAYA), (l.deep_dumb, "deep", F1_RED)];
+    let ahead = match zones.iter().find(|&&(at, ..)| at > used) {
+        Some(&(at, name, _)) => format!("{} to {name}", tokens(at - used)),
+        None => format!("{} ctx", tokens(used)),
+    };
+    // Each zone's start as a tick where the draining bar will cross it.
+    let ticks: Vec<(f64, Color)> = zones
+        .iter()
+        .filter(|&&(at, ..)| at < l.context)
+        .map(|&(at, _, color)| (1.0 - at as f64 / l.context as f64, color))
+        .collect();
     readout.extend([
         Span::styled(format!("{:>3.0}% ", left * 100.0), Style::new().fg(fuel_color).bold()),
-        Span::styled(format!("{}/{} ctx", tokens(used), tokens(view.limits.context)), Style::new().fg(DIM)),
+        Span::styled(ahead, Style::new().fg(DIM)),
     ]);
-    gauge_row(frame, fuel, "FUEL", left, fuel_color, readout);
+    ticked_gauge_row(frame, fuel, "FUEL", left, fuel_color, &ticks, readout);
 
     let hit = t.cache_hit_rate();
     // The colours of a tyre temperature display: green in the window, blue cold.
@@ -450,18 +485,21 @@ fn render_telemetry(frame: &mut Frame, area: Rect, view: &View, spark_height: u1
     let sum = t.totals();
     let cells = Layout::horizontal([Constraint::Ratio(1, 5); 5]).split(totals);
     let short = cells[0].width < 9;
+    // COST, car and crew at standard API rates, in place of the input
+    // tokens that caching keeps near zero.
+    let cost = t.cost_usd() + team.crew_cost_usd();
     let readouts = [
-        ("IN", "IN", sum.input),
-        ("OUT", "OUT", sum.output),
-        ("C.READ", "CR", sum.cache_read),
-        ("C.WRITE", "CW", sum.cache_write),
-        ("THINK", "THK", sum.thinking),
+        ("COST", "$", dollars(cost)),
+        ("OUT", "OUT", tokens(sum.output)),
+        ("C.READ", "CR", tokens(sum.cache_read)),
+        ("C.WRITE", "CW", tokens(sum.cache_write)),
+        ("THINK", "THK", tokens(sum.thinking)),
     ];
     for ((long_label, short_label, value), cell) in readouts.into_iter().zip(cells.iter()) {
         let label = if short { short_label } else { long_label };
         let lines = vec![
             Line::from(Span::styled(format!(" {label}"), Style::new().fg(DIM))),
-            Line::from(Span::styled(format!(" {}", tokens(value)), Style::new().fg(TEXT).bold())),
+            Line::from(Span::styled(format!(" {value}"), Style::new().fg(TEXT).bold())),
         ];
         frame.render_widget(Paragraph::new(lines), *cell);
     }
@@ -836,13 +874,21 @@ fn tool_label(name: &str) -> &str {
     }
 }
 
+/// Token counts as the app mod writes them: 45.9k, 192k, 1M, 9.37M.
 fn tokens(n: u64) -> String {
+    // Trailing zeros go: 1M, not 1.00M; 2k, not 2.0k.
+    let trim = |s: String| s.trim_end_matches('0').trim_end_matches('.').to_owned();
     match n {
         0..1_000 => n.to_string(),
-        1_000..100_000 => format!("{:.1}k", n as f64 / 1e3),
+        1_000..100_000 => format!("{}k", trim(format!("{:.1}", n as f64 / 1e3))),
         100_000..1_000_000 => format!("{:.0}k", n as f64 / 1e3),
-        _ => format!("{:.2}M", n as f64 / 1e6),
+        _ => format!("{}M", trim(format!("{:.2}", n as f64 / 1e6))),
     }
+}
+
+/// Dollars: cents under $100, whole dollars above.
+fn dollars(usd: f64) -> String {
+    if usd < 100.0 { format!("${usd:.2}") } else { format!("${usd:.0}") }
 }
 
 /// Time left in whole minutes, rounded down, or seconds in the last minute.
@@ -1111,6 +1157,10 @@ mod tests {
         assert_eq!(tokens(13_824), "13.8k");
         assert_eq!(tokens(123_951), "124k");
         assert_eq!(tokens(1_868_517), "1.87M");
+        assert_eq!(tokens(1_000_000), "1M");
+        assert_eq!(tokens(2_000), "2k");
+        assert_eq!(dollars(4.061), "$4.06");
+        assert_eq!(dollars(123.4), "$123");
         assert_eq!(lap_time(250), "0.25s");
         assert_eq!(lap_time(10_758), "10.8s");
         assert_eq!(lap_time(83_456), "1:23.5");

@@ -4,15 +4,18 @@ The `herdr-app-mod/` folder holds the screen as a mod for the Herdr desktop app 
 
 ## Install
 
-1. Build the binary: `cargo build --release`.
+1. Get the binary: `herdr plugin install gio1612/herdr-pitwall`, or clone the repository and run `cargo build --release`.
 
 2. Put the mod in the app's mods folder under the name `pitwall`. The mod loads its icons from `mods/pitwall/icons`, so the name matters.
 
 	```sh
-	ln -s "$PWD/herdr-app-mod" ~/.config/herdr-app/mods/pitwall
+	# after herdr plugin install
+	ln -s ~/.config/herdr/plugins/github/pitwall-*/herdr-app-mod ~/.config/herdr-app/mods/pitwall
+	# or from a clone
+	ln -s ~/Projects/pitwall/herdr-app-mod ~/.config/herdr-app/mods/pitwall
 	```
 
-	Herdr then writes its `jsconfig.json` and `gpui-kit.d.ts` into `herdr-app-mod/`, and `.gitignore` keeps them out of git. A copy (`cp -r herdr-app-mod ~/.config/herdr-app/mods/pitwall`) works too, but then each change needs copying again.
+	Herdr then writes its `jsconfig.json` and `gpui-kit.d.ts` into `herdr-app-mod/`, and `.gitignore` keeps them out of git. A copy (`cp -r`) works too, but then each update needs copying again.
 
 3. Check that the mod loads:
 
@@ -26,7 +29,14 @@ The `herdr-app-mod/` folder holds the screen as a mod for the Herdr desktop app 
 	"ctrl-shift-m": { "command": "pane.split", "args": { "direction": "right", "mod": "pitwall", "props": { "fit": "third" } } }
 	```
 
-The mod runs the binary at `~/<REPO>/target/release/pitwall`, with `REPO` set to `Projects/pitwall` at the top of `herdr-app-mod/main.js`. If the repository is somewhere else, change `REPO`. After `cargo install --path .`, change `pitwallBin` to `~/.cargo/bin/pitwall` instead.
+When a mod copy starts, it looks for the binary once, and the first match wins:
+
+1. `~/<REPO>/target/release/pitwall`, with `REPO` set to `Projects/pitwall` at the top of `herdr-app-mod/main.js`. Change `REPO` if you cloned the repository somewhere else.
+2. `~/.config/herdr/plugins/github/pitwall-*/target/release/pitwall`, from `herdr plugin install`.
+3. `~/.cargo/bin/pitwall`, from `cargo install --path .`.
+4. `pitwall` on the `PATH`.
+
+Without a match, the pane shows `NO SIGNAL` with the commands that build it.
 
 `mod.json` sets `"place": "none"`, so Herdr does not add the mod to a layout on its own.
 
