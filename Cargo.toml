@@ -3,6 +3,8 @@ name = "pitwall"
 version = "0.1.0"
 edition = "2024"
 description = "F1 pitwall-style live telemetry for a Claude Code session, as a herdr plugin pane"
+license = "MIT"
+repository = "https://github.com/gio1612/herdr-pitwall"
 
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }

@@ -129,6 +129,10 @@ cargo build --release  # the mod picks up the new binary on its next poll
 
 Herdr reloads a mod when its files change, so with the symlink above an edit to `herdr-app-mod/main.js` shows at once. `herdr-app check herdr-app-mod` loads it once and reports errors.
 
+## License
+
+[MIT](LICENSE).
+
 ## Disclaimer
 
 Pitwall is an independent project. It is not affiliated with or endorsed by Formula 1, the FIA, any racing team, or Anthropic. The racing words are a metaphor.
