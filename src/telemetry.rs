@@ -215,6 +215,20 @@ struct Request {
     started: Ts,
     usage: Usage,
     skill: Option<String>,
+    /// The model that answered, which prices the request.
+    model: Option<String>,
+    /// How long the cache it wrote lives, which prices the write.
+    cache_ttl: Option<CacheTtl>,
+}
+
+impl Request {
+    /// What the request cost at standard rates; `None` for an unknown model.
+    fn cost_usd(&self) -> Option<f64> {
+        let u = &self.usage;
+        let r = pricing::rates(self.model.as_deref()?, u.context())?;
+        let write = r.input * self.cache_ttl.unwrap_or(CacheTtl::FiveMinutes).write_multiplier();
+        Some((u.input as f64 * r.input + u.output as f64 * r.output + u.cache_read as f64 * r.cache_read + u.cache_write as f64 * write) / 1e6)
+    }
 }
 
 struct Pending {
@@ -270,11 +284,12 @@ impl Telemetry {
                     Some(seen) => seen.started,
                     None => self.last_input_ts.filter(|&input| input <= ts).unwrap_or(ts),
                 };
-                self.requests.insert(request_id.clone(), Request { ts, started, usage, skill });
-                self.last_request = Some(request_id);
                 if model.is_some() {
                     self.model = model;
                 }
+                let model = self.model.clone();
+                self.requests.insert(request_id.clone(), Request { ts, started, usage, skill, model, cache_ttl });
+                self.last_request = Some(request_id);
                 self.in_turn = !turn_ended;
             }
             Record::ToolCall {
@@ -365,6 +380,12 @@ impl Telemetry {
         self.requests
             .values()
             .fold(Usage::default(), |sum, r| sum.add(r.usage))
+    }
+
+    /// Dollars spent at standard rates, over the requests of a known model.
+    pub fn cost_usd(&self) -> f64 {
+        // A fold from 0.0: an empty f64 sum is -0.0.
+        self.requests.values().filter_map(Request::cost_usd).fold(0.0, |sum, usd| sum + usd)
     }
 
     /// Every skill that started or has requests credited to it.
@@ -651,6 +672,10 @@ impl Team {
         self.crew
             .iter()
             .fold(Usage::default(), |sum, m| sum.add(m.telemetry.totals()))
+    }
+
+    pub fn crew_cost_usd(&self) -> f64 {
+        self.crew.iter().map(|m| m.telemetry.cost_usd()).fold(0.0, |sum, usd| sum + usd)
     }
 
     /// Car and crew together.

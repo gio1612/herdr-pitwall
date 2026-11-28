@@ -57,8 +57,33 @@ const SETTINGS = {
   near_dumb: ["NEAR DUMB", "tokens · FUEL turns yellow", YELLOW],
   dumb: ["DUMB ZONE", "tokens · FUEL turns orange", PAPAYA],
   deep_dumb: ["DEEP DUMB", "tokens · FUEL turns red", RED],
-  burn_usd: ["BURNING", "dollars · a cache rewrite this dear burns TYRES", RED],
+  burn_usd: ["BURNING", "dollars · rewrite cost that sets BURNING", RED],
 };
+
+// A form value as pitwall reads it: 150k, 1M, 1.5M or a plain number; NaN when not.
+function parseSetting(text) {
+  const m = /^\s*(\d+(?:\.\d+)?)\s*([kKmM]?)\s*$/.exec(text);
+  if (!m) return NaN;
+  return Number(m[1]) * ({ k: 1e3, m: 1e6 }[m[2].toLowerCase()] ?? 1);
+}
+
+// What is wrong with the form's values, per key: the fuel thresholds must not
+// decrease and must fit in the window.
+function settingErrors(values) {
+  const errors = {};
+  for (const [key, n] of Object.entries(values)) {
+    if (!Number.isFinite(n) || n <= 0) errors[key] = key === "burn_usd" ? "a number of dollars above 0" : "tokens, like 150k or 1M";
+  }
+  const order = [["near_dumb", "dumb", "DUMB ZONE"], ["dumb", "deep_dumb", "DEEP DUMB"]];
+  for (const [low, high, name] of order) {
+    if (!errors[low] && !errors[high] && values[low] > values[high]) errors[low] = `must not be above ${name}`;
+  }
+  return errors;
+}
+
+// The FUEL zones the next token threshold starts: [key, name in a gauge's detail].
+// Short, as the chips' narrow text, so the readout keeps room for the chip.
+const NEXT_ZONES = [["near_dumb", "~dumb"], ["dumb", "dumb"], ["deep_dumb", "deep"]];
 
 // A setting as the form shows it: tokens as 150k or 1M, which pitwall reads back.
 function settingText(key, n) {
@@ -68,10 +93,12 @@ function settingText(key, n) {
   return String(n);
 }
 
-// A red alarm chip pulses.
-const chip = (color, ink, text) => div().flex_none().px(4).h(14).flex().items_center().rounded(2).bg(color)
-  .text_size(9).font_bold().whitespace_nowrap().text_color(ink).child(text)
-  .when(color === RED, (el) => el.loop("opacity", { from: 0.35, to: 1, period: 700 }));
+// An alarm chip: an outline in its colour, so it never reads as part of a bar
+// of the same colour. A red one is solid and pulses.
+const chip = (color, ink, text) => div().flex_none().px(4).h(14).flex().items_center().rounded(2)
+  .text_size(9).font_bold().whitespace_nowrap().child(text)
+  .when(color === RED, (el) => el.bg(color).text_color(ink).loop("opacity", { from: 0.35, to: 1, period: 700 }))
+  .when(color !== RED, (el) => el.border(1).border_color(color).text_color(color));
 
 // The upper panel grows to this many rows of its tab, then scrolls. The lower
 // panel takes the height left, never less than LOWER_MIN: its header 22, a
@@ -118,19 +145,23 @@ function read({ code, stdout, stderr }) {
   if (data?.session === null) return { kind: "no_session" };
   const whole = data?.session && data.car_state && data.context && data.totals && data.crew_totals && data.grand_totals
     && [data.output_per_minute, data.tools, data.radio, data.crew, data.crew_output_per_minute, data.skills].every(Array.isArray)
-    && data.skills.every((s) => Number.isInteger(s.reads));
+    && data.skills.every((s) => Number.isInteger(s.reads))
+    && typeof data.cost_usd === "number" && Number.isInteger(data.context.dumb);
   return whole ? { kind: "live", data } : { kind: "error", message: "pitwall's JSON lacks fields; rebuild pitwall" };
 }
 
 // MCP tools carry a `mcp__server__tool` prefix too long for a pane.
 const toolLabel = (name) => (name.startsWith("mcp__") ? name.split("__").at(-1) : name);
 
+// Trailing zeros go: 1M, not 1.00M; 2k, not 2.0k.
 function tokens(n) {
   if (n < 1e3) return String(n);
-  if (n < 1e5) return `${(n / 1e3).toFixed(1)}k`;
+  if (n < 1e5) return `${parseFloat((n / 1e3).toFixed(1))}k`;
   if (n < 1e6) return `${(n / 1e3).toFixed(0)}k`;
-  return `${(n / 1e6).toFixed(2)}M`;
+  return `${parseFloat((n / 1e6).toFixed(2))}M`;
 }
+
+const dollars = (usd) => `$${usd < 100 ? usd.toFixed(2) : usd.toFixed(0)}`;
 
 const pad2 = (n) => String(n).padStart(2, "0");
 
@@ -191,9 +222,11 @@ const RADIO = {
 // What a crew member is called: what it was asked to do, else its type.
 const crewLabel = (c) => c.description || c.agent_type || c.id;
 
-// Every model id starts with "claude-", which the row cannot spare.
+// Every model id starts with "claude-", which a pane cannot spare.
+const modelLabel = (model) => model?.replace(/^claude-/, "");
+
 function crewModel(c) {
-  const model = c.model?.replace(/^claude-/, "");
+  const model = modelLabel(c.model);
   return [model, c.effort].filter(Boolean).join("·") || "-";
 }
 
@@ -266,15 +299,24 @@ function gaugeModels(t, d) {
     ? [window("SESSION", "5H", d.driver.session, true), window("WEEK", "7D", d.driver.week, false)]
     : [];
   // Fuel is the context left: a fresh session starts on a full tank.
-  const left = Math.max(0, 1 - d.context.used / d.context.limit);
-  const [fuel, alarm, alarmShort, alarmInk] = FUEL_ZONES[d.context.zone] ?? FUEL_ZONES.clear;
+  const ctx = d.context;
+  const left = Math.max(0, 1 - ctx.used / ctx.limit);
+  const [fuel, alarm, alarmShort, alarmInk] = FUEL_ZONES[ctx.zone] ?? FUEL_ZONES.clear;
+  // What to act on is the distance to the next zone, not the share of the window.
+  const next = NEXT_ZONES.find(([key]) => ctx[key] > ctx.used);
+  const ahead = next ? `${tokens(ctx[next[0]] - ctx.used)} to ${next[1]}` : `${tokens(ctx.used)} ctx`;
+  // Each zone's start as a tick where the draining bar will cross it.
+  const ticks = NEXT_ZONES.filter(([key]) => ctx[key] < ctx.limit)
+    .map(([key]) => [1 - ctx[key] / ctx.limit, FUEL_ZONES[key][0]]);
   const [tyre, temp] = TYRE_TEMPS[d.tyres] ?? [t.dim, null];
   const burning = d.cache_alarm === "burning";
   const car = [
     {
       label: "FUEL", value: `${Math.round(left * 100)}%`, ratio: left, color: fuel,
       chip: alarm && { color: fuel, ink: alarmInk, text: alarm, short: alarmShort },
-      detail: `${tokens(d.context.used)} / ${tokens(d.context.limit)} ctx`,
+      detail: ahead,
+      full: next ? `${tokens(ctx.used)} · ${ahead}` : ahead,
+      ticks,
     },
     {
       label: "TYRES", value: d.cache_hit == null ? "--%" : `${Math.round(d.cache_hit * 100)}%`,
@@ -337,6 +379,12 @@ export default class Pitwall extends View {
     this.inputs = Object.fromEntries(Object.keys(SETTINGS).map((key) => {
       const state = InputState.new({});
       state.on("submit", (_e, cx) => this.saveSettings(cx));
+      // Each keystroke redraws the edit marks, the checks and the preview.
+      state.on("change", (_e, cx) => {
+        this.confirmDiscard = false;
+        if (this.formNote && !this.formNote.ok) this.formNote = null;
+        cx.notify();
+      });
       return [key, state];
     }));
     if (p?.settings) this.toggleSettings(cx);
@@ -438,7 +486,11 @@ export default class Pitwall extends View {
       .when(Boolean(head), (el) => el.child(head))
       .child(list);
     if (side === "lower") return body.flex_1().min_h(LOWER_MIN);
-    return body.h(UPPER_H).flex_shrink(1).min_h(UPPER_MIN).child(div().flex_none().h(6));
+    // With two tabs the height stays fixed, so a switch does not move the
+    // lower panel. With one it fits its rows, up to UPPER_H.
+    const fit = 22 + (head ? 18 : 2) + Math.max(1, rows.length) * (shown.rowH ?? 20) + 6;
+    const h = many ? UPPER_H : Math.min(UPPER_H, fit);
+    return body.h(h).flex_shrink(1).min_h(Math.min(UPPER_MIN, h)).child(div().flex_none().h(6));
   }
 
   header(t, num, width) {
@@ -449,10 +501,16 @@ export default class Pitwall extends View {
     // Narrow, the lap and clock leave the status row for one of their own and
     // the model goes, so the state label keeps its room.
     const narrow = width < 280;
+    // The state's words need room beside the lap and clock.
+    const words = width >= 360 || (narrow && width >= 200);
     const lap = () => h_flex().flex_none().gap(4).items_center()
       .child(div().text_size(10).text_color(t.dim).child("LAP"))
       .child(num(div().text_size(12).font_bold()).child(String(d.laps)));
-    const clock = () => num(div().flex_none().text_size(12.5).font_bold().text_color(YELLOW)).child(raceClock(d.clock_seconds));
+    const clock = () => num(div().flex_none().text_size(12.5).font_bold()).child(raceClock(d.clock_seconds));
+    // The third row only holds what changes: the running skill and, in RESUME,
+    // the driver's limits. The folder is in the title's tooltip.
+    const skill = d?.active_skill ? skillLabel(d.active_skill)[0] : null;
+    const strip = Boolean(d?.driver) && this.mode === "resume";
     return v_flex()
       .flex_none()
       .px(10)
@@ -465,14 +523,18 @@ export default class Pitwall extends View {
         h_flex()
           .gap(8)
           .items_center()
-          .child(div().flex_none().px(6).h(18).flex().items_center().rounded(2).bg(RED)
-            .text_size(11).font_bold().italic().text_color("#ffffff").child("PITWALL"))
-          .child(div().id("state").flex_none().size(18).flex().items_center().justify_center().rounded(3)
+          // Red is for alarms, so the brand is neutral.
+          .child(div().flex_none().px(6).h(18).flex().items_center().rounded(2).bg(t.foreground + "17")
+            .text_size(11).font_bold().italic().child("PITWALL"))
+          // The car's state in words where there is room; narrow, the icon and a tooltip.
+          .child(h_flex().id("state").min_w(0).h(18).px(words ? 6 : 0).gap(5).items_center().rounded(3)
+            .when(!words, (el) => el.flex_none().w(18).justify_center())
             .tooltip(state.label)
             .bg(state.color + "26")
             .text_color(state.color)
-            .child(icon(state.icon, 13))
-            .when(state.live, (el) => el.loop("opacity", { from: 0.35, to: 1, period: 1000 })))
+            .child(icon(state.icon, 12))
+            .when(words, (el) => el.child(div().min_w(0).truncate().text_size(10.5).font_bold().child(state.label)))
+            .when(state.live, (el) => el.loop("opacity", { from: 0.5, to: 1, period: 1000 })))
           .child(div().flex_1())
           .when(Boolean(d) && !this.settingsOpen, (el) => el.child(this.modeSwitch(t)))
           .when(Boolean(d) && !narrow, (el) => el.child(lap()).child(clock()))
@@ -483,18 +545,22 @@ export default class Pitwall extends View {
         h_flex()
           .gap(8)
           .items_center()
-          .child(div().flex_1().min_w(0).truncate().text_size(13).font_semibold().child(d.session.title ?? "untitled session"))
-          .when(!narrow, (el) => el.child(num(div().flex_none().text_size(11).text_color(TRACE)).child(d.session.model ?? "-"))),
+          .child(div().id("title").flex_1().min_w(0).truncate().text_size(13).font_semibold()
+            .tooltip(folder)
+            .child(d.session.title ?? "untitled session"))
+          .when(!narrow, (el) => el.child(num(div().flex_none().text_size(11).text_color(TRACE)).child(modelLabel(d.session.model) ?? "-"))),
       ))
-      .child(h_flex()
+      // Before a session the folder is all the header can say.
+      .when(!d, (el) => el.child(num(div().min_w(0).text_size(10.5).text_color(t.dim).overflow_hidden().whitespace_nowrap().text_ellipsis_start()).child(folder)))
+      .when((Boolean(skill) && !narrow) || strip, (el) => el.child(h_flex()
         .gap(8)
         .items_center()
-        .child(num(div().flex_1().min_w(0).text_size(10.5).text_color(t.dim).overflow_hidden().whitespace_nowrap().text_ellipsis_start()).child(folder))
         // The skill the running car's latest request is credited to.
-        .when(Boolean(d?.active_skill) && !narrow, (el) => el.child(h_flex().flex_none().max_w(width * 0.3).gap(4).items_center()
-          .child(div().flex_none().text_size(8.5).text_color(YELLOW).child("▶"))
-          .child(div().min_w(0).truncate().text_size(10.5).font_semibold().child(skillLabel(d.active_skill)[0]))))
-        .when(Boolean(d?.driver) && this.mode === "resume", (el) => el.child(this.driverStrip(t, num, d, width))));
+        .child(h_flex().flex_1().min_w(0).gap(4).items_center()
+          .when(Boolean(skill) && !narrow, (el) => el
+            .child(div().flex_none().text_size(9).text_color(t.muted).child("▶"))
+            .child(div().min_w(0).truncate().text_size(10.5).font_semibold().child(skill))))
+        .when(strip, (el) => el.child(this.driverStrip(t, num, d, width)))));
   }
 
   noSignal(t, num) {
@@ -533,8 +599,8 @@ export default class Pitwall extends View {
         .gap(7)
         .items_center()
         .text_color(head.on ? t.foreground : t.dim)
-        .child(div().flex_none().w(3).h_full().when(head.on, (el) => el.bg(RED)))
-        .child(icon(head.key, 12).when(head.on, (el) => el.text_color(RED)))
+        .child(div().flex_none().w(3).h_full().when(head.on, (el) => el.bg(t.foreground)))
+        .child(icon(head.key, 12))
         .child(div().min_w(0).truncate().text_size(11).font_bold().italic().child(head.title))
         .when(head.count != null, (el) => el.child(num(div().flex_none().text_size(10.5)).child(String(head.count))))
         .when(Boolean(head.pick), (el) => el
@@ -544,11 +610,15 @@ export default class Pitwall extends View {
       .child(div().flex_1().min_w(0).truncate().text_right().text_size(10.5).text_color(t.dim).child(note));
   }
 
-  // A track with parts stacked from the left: [[ratio, color], ...].
-  bar(t, parts, height = 9) {
+  // A track with parts stacked from the left: [[ratio, color], ...], and
+  // ticks at [[ratio, color], ...]: a gap in the fill, the colour on the track.
+  bar(t, parts, height = 9, ticks = []) {
     const pct = (ratio) => Math.round(Math.min(1, Math.max(0, ratio)) * 1000) / 10;
-    return h_flex().flex_1().min_w(0).h(height).rounded(2).overflow_hidden().bg(t.foreground + "17")
-      .children(parts.map(([ratio, color]) => div().flex_none().h_full().w(`${pct(ratio)}%`).bg(color)));
+    const filled = parts.reduce((n, [ratio]) => n + ratio, 0);
+    return h_flex().flex_1().min_w(0).h(height).rounded(2).overflow_hidden().bg(t.foreground + "17").relative()
+      .children(parts.map(([ratio, color]) => div().flex_none().h_full().w(`${pct(ratio)}%`).bg(color)))
+      .children(ticks.map(([ratio, color]) => div().absolute().top(0).h_full().w(2).left(`${pct(ratio)}%`)
+        .bg(ratio < filled ? t.background : color)));
   }
 
   gauge(t, label, bar, readout, wide) {
@@ -557,7 +627,9 @@ export default class Pitwall extends View {
         .child(icon(label.toLowerCase(), 11))
         .child(div().text_size(10.5).font_bold().child(label)))
       .child(bar)
-      .child(h_flex().flex_none().w(wide ? 118 : 64).gap(6).items_center().justify_end().children(readout));
+      // A fixed width that holds the chip, value and detail, so nothing
+      // spills over the bar and both bars line up.
+      .child(h_flex().flex_none().w(wide ? 196 : 92).gap(6).items_center().justify_end().overflow_hidden().children(readout));
   }
 
   // RESUME: the car's gauges as bars; the driver's limits sit in the header.
@@ -567,49 +639,50 @@ export default class Pitwall extends View {
     if (this.mode === "resume") {
       const wide = width >= 300;
       return v_flex().flex_none().px(10).py(7).gap(3)
-        .children(car.map((g) => this.gauge(t, g.label, this.bar(t, [[g.ratio, g.color]]), [
+        .children(car.map((g) => this.gauge(t, g.label, this.bar(t, [[g.ratio, g.color]], 9, g.ticks), [
           g.chip ? chip(g.chip.color, g.chip.ink, wide ? g.chip.text : g.chip.short) : null,
           num(div().text_size(12).font_bold().text_color(g.color)).child(g.value),
-          wide ? num(div().text_size(10.5).text_color(g.alert ? RED : t.dim)).whitespace_nowrap()
+          // The detail gives way first, so the chip and value always show whole.
+          wide ? num(div().min_w(0).truncate().text_size(10.5).text_color(g.alert ? RED : t.dim))
             .when(g.alert, (el) => el.font_bold()).child(g.detail) : null,
         ].filter(Boolean), wide)));
     }
     const columns = width >= 300 ? 2 : 1;
+    // Two tiles in a narrow pane take the chips' short text.
+    const short = columns === 2 && width < 440;
     const group = (title, items) => v_flex().gap(4)
       .child(h_flex().gap(5).items_center().text_color(t.dim)
         .child(icon(title.toLowerCase(), 11))
         .child(div().text_size(9).font_bold().child(title)))
-      .children(chunks(items, columns).map((row) => h_flex().gap(6).children(row.map((g) => this.tile(t, num, g)))));
+      .children(chunks(items, columns).map((row) => h_flex().gap(6).children(row.map((g) => this.tile(t, num, g, short)))));
     return v_flex().flex_none().px(10).py(7).gap(6)
       .when(driver.length > 0, (el) => el.child(group("DRIVER", driver)))
       .child(group("CAR", car));
   }
 
   // One gauge as a tile: its name, chip and value, a bar, and one line of detail.
-  tile(t, num, g) {
-    return v_flex().flex_1().min_w(0).gap(4).px(8).py(6).rounded(4).bg(t.foreground + "08")
+  tile(t, num, g, short) {
+    return v_flex().flex_1().min_w(0).gap(4).px(8).py(6).rounded(4).overflow_hidden().bg(t.foreground + "08")
       .child(h_flex().gap(6).items_center()
         .child(icon(g.label.toLowerCase(), 12).text_color(g.color))
         .child(div().flex_none().text_size(10.5).font_bold().text_color(t.muted).child(g.label))
-        .when(Boolean(g.chip), (el) => el.child(chip(g.chip.color, g.chip.ink, g.chip.text)))
+        .when(Boolean(g.chip), (el) => el.child(chip(g.chip.color, g.chip.ink, short ? g.chip.short : g.chip.text)))
         .child(div().flex_1())
         .child(num(div().flex_none().text_size(18).font_bold().text_color(g.color)).child(g.value)))
-      .child(this.bar(t, [[g.ratio, g.color]], 6))
+      .child(this.bar(t, [[g.ratio, g.color]], 6, g.ticks))
       .child(num(div().truncate().text_size(10.5).text_color(g.alert ? RED : t.dim))
-        .when(g.alert, (el) => el.font_bold()).child(g.detail));
+        .when(g.alert, (el) => el.font_bold()).child(g.full ?? g.detail));
   }
 
-  // The driver's limits in RESUME, on the header's folder line: a small bar,
-  // the share used, and the time to the session reset or the week's day.
+  // The driver's limits in RESUME, on the header's last line: the share used
+  // and the time to the session reset or the week's day, as 5H 8% · 4h22m.
   driverStrip(t, num, d, width) {
     const { driver } = gaugeModels(t, d);
-    const bars = width >= 360;
-    return h_flex().flex_none().gap(10).items_center().children(driver.map((g) => h_flex().gap(4).items_center()
+    return h_flex().flex_none().gap(12).items_center().children(driver.map((g) => h_flex().id(`driver-${g.short}`).gap(4).items_center()
       .tooltip(`${g.label}: ${g.value} used, ${g.detail}`)
       .child(div().text_size(10).font_bold().text_color(t.dim).child(g.short))
-      .when(bars, (el) => el.child(div().w(34).child(this.bar(t, [[g.ratio, g.color]], 5))))
       .child(num(div().text_size(11).font_bold().text_color(g.color)).child(g.value))
-      .child(num(div().text_size(10).text_color(t.dim)).whitespace_nowrap().child(g.brief))));
+      .when(width >= 240, (el) => el.child(num(div().text_size(10).text_color(t.dim)).whitespace_nowrap().child(`· ${g.brief}`)))));
   }
 
   // RESUME and DETAILED as icons, the shown one bright; a click on the other switches.
@@ -630,25 +703,47 @@ export default class Pitwall extends View {
     cx.notify();
   }
 
-  // The gear: opens the settings form over the telemetry, red while open; a
+  // The gear: opens the settings form over the telemetry, bright while open; a
   // second click goes back.
   settingsButton(t) {
     const open = this.settingsOpen;
     return div().id("settings").flex_none().size(18).flex().items_center().justify_center().rounded(3)
       .cursor_pointer()
       .tooltip(open ? "Back to the telemetry" : "Alarm settings")
-      .text_color(open ? RED : t.dim)
+      .text_color(open ? t.foreground : t.dim)
       .when(open, (el) => el.bg(t.foreground + "1f"))
-      .hover((s) => s.bg(t.foreground + "0f").text_color(open ? RED : t.foreground))
-      .on_click((_e, cx) => this.toggleSettings(cx))
+      .hover((s) => s.bg(t.foreground + "0f").text_color(t.foreground))
+      .on_click((_e, cx) => (this.settingsOpen ? this.leaveSettings(cx) : this.toggleSettings(cx)))
       .child(icon("settings", 13));
   }
 
   toggleSettings(cx) {
     this.settingsOpen = !this.settingsOpen;
     this.formNote = null;
+    this.confirmDiscard = false;
     if (this.settingsOpen) this.runSettings([], cx);
     cx.notify();
+  }
+
+  // Leaving with edits asks once: the first click warns, the second discards.
+  leaveSettings(cx) {
+    if (this.edited().length > 0 && !this.confirmDiscard) {
+      this.confirmDiscard = true;
+      this.formNote = { ok: false, text: "Unsaved changes. DISCARD leaves without saving them." };
+      cx.notify();
+      return;
+    }
+    this.toggleSettings(cx);
+  }
+
+  // The keys whose field differs from the saved value.
+  edited() {
+    return (this.report?.fields ?? []).filter((f) => this.inputs[f.key].value().trim() !== settingText(f.key, f.value)).map((f) => f.key);
+  }
+
+  // Every field's value as pitwall would read it.
+  formValues() {
+    return Object.fromEntries(Object.keys(SETTINGS).map((key) => [key, parseSetting(this.inputs[key].value())]));
   }
 
   // Runs `pitwall settings`, with `set` and the assignments when there are
@@ -677,13 +772,19 @@ export default class Pitwall extends View {
 
   saveSettings(cx) {
     if (this.saving || !this.report) return;
+    if (Object.keys(settingErrors(this.formValues())).length > 0) {
+      this.formNote = { ok: false, text: "Fix the marked fields first." };
+      cx.notify();
+      return;
+    }
+    this.confirmDiscard = false;
     this.runSettings(this.report.fields.map((f) => `${f.key}=${this.inputs[f.key].value()}`), cx);
   }
 
   // Puts every default in the form; Save keeps them.
   fillDefaults(cx) {
     for (const f of this.report?.fields ?? []) this.inputs[f.key].set_value(settingText(f.key, f.default));
-    this.formNote = { ok: true, text: "Defaults filled in. Save to keep them." };
+    this.formNote = { ok: true, text: "Defaults filled in. SAVE keeps them." };
     cx.notify();
   }
 
@@ -691,23 +792,34 @@ export default class Pitwall extends View {
     const r = this.report;
     const h = home();
     const where = r ? (r.path.startsWith(h) ? `~${r.path.slice(h.length)}` : r.path) : "";
+    // Primary is the foreground inverted: red is for alarms.
     const button = (id, label, primary, enabled, onClick) => div().id(id).flex_none().h(24).px(12).flex().items_center()
       .rounded(3).text_size(10.5).font_bold()
-      .when(primary, (el) => el.bg(enabled ? RED : t.foreground + "17").text_color(enabled ? "#ffffff" : t.dim))
+      .when(primary, (el) => el.bg(enabled ? t.foreground : t.foreground + "17").text_color(enabled ? t.background : t.dim))
       .when(!primary, (el) => el.border(1).border_color(t.border).text_color(enabled ? t.foreground : t.dim))
       .when(enabled, (el) => el.cursor_pointer().hover((s) => s.opacity(0.85)).on_click(onClick))
       .child(label);
+    const edited = new Set(this.edited());
+    const values = this.formValues();
+    const errors = settingErrors(values);
     const row = (f) => {
       const [title, hint, color] = SETTINGS[f.key] ?? [f.key, "", null];
+      const changed = edited.has(f.key);
+      const error = errors[f.key];
       return h_flex().flex_none().px(10).py(6).gap(8).items_center()
         .child(div().flex_none().w(3).h(26).rounded(1).bg(color ?? t.foreground + "26"))
         .child(v_flex().flex_1().min_w(0).gap(1)
-          .child(div().truncate().text_size(11).font_bold().italic().child(title))
-          .child(div().truncate().text_size(10).text_color(t.dim).child(`${hint} · default ${settingText(f.key, f.default)}`))
+          .child(h_flex().gap(6).items_center()
+            .child(div().min_w(0).truncate().text_size(11).font_bold().italic().child(title))
+            .when(changed, (el) => el.child(div().flex_none().text_size(9.5).text_color(TRACE).child("EDITED"))))
+          // The hint wraps rather than lose its default in a narrow pane.
+          .child(error
+            ? div().text_size(10).font_bold().text_color(RED).child(error)
+            : div().text_size(10).text_color(t.dim).child(`${hint} · default ${settingText(f.key, f.default)}`))
           .when(f.env_value != null, (el) => el.child(num(div().truncate().text_size(10).text_color(YELLOW))
             .child(`${f.env}=${f.env_value} overrides this`))))
         .child(num(div().id(`set-${f.key}`).flex_none().w(92).h(26).px(8).flex().items_center().rounded(3)
-          .border(1).border_color(t.border).bg(t.foreground + "08").cursor_text()
+          .border(1).border_color(error ? RED : changed ? TRACE : t.border).bg(t.foreground + "08").cursor_text()
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .child(Input.new(this.inputs[f.key]).h_full().text_size(12).text_color(t.foreground))));
     };
@@ -718,17 +830,42 @@ export default class Pitwall extends View {
         ? div().flex_1().min_h(0).relative()
           .child(v_flex().id("settings-list").size_full().overflow_y_scroll().pr(8).pt(4)
             .child(div().px(10).pb(4).text_size(10.5).text_color(t.muted)
-              .child("Tokens take k and M, like 150k or 1M. Enter or Save applies them to every pitwall screen."))
-            .children(r.fields.map(row)))
+              .child("Tokens take k and M, like 150k or 1M. Enter or SAVE applies them to every pitwall screen."))
+            .children(r.fields.map(row))
+            .child(this.zonePreview(t, num, values, errors)))
           .child(Scrollbar.vertical("settings-list").mode("always").absolute().inset_0())
         : div().flex_1().px(10).py(6).text_color(t.dim).child(note ? "" : "Loading…"))
       .when(Boolean(note), (el) => el.child(div().flex_none().mx(10).mb(6).px(8).py(5).rounded(3)
         .bg((note.ok ? GREEN : RED) + "1f").text_size(11).text_color(note.ok ? GREEN : RED).child(note.text)))
       .child(h_flex().flex_none().px(10).py(8).gap(8).items_center().border_t(1).border_color(t.border)
-        .child(button("settings-back", "BACK", false, true, (_e, cx) => this.toggleSettings(cx)))
+        .child(button("settings-back", this.confirmDiscard ? "DISCARD" : "BACK", false, true, (_e, cx) => this.leaveSettings(cx)))
         .child(div().flex_1())
-        .child(button("settings-defaults", "DEFAULTS", false, Boolean(r), (_e, cx) => this.fillDefaults(cx)))
-        .child(button("settings-save", this.saving ? "SAVING…" : "SAVE", true, Boolean(r) && !this.saving, (_e, cx) => this.saveSettings(cx))));
+        .child(button("settings-defaults", "RESET TO DEFAULTS", false, Boolean(r), (_e, cx) => this.fillDefaults(cx)))
+        .child(button("settings-save", this.saving ? "SAVING…" : "SAVE", true, Boolean(r) && !this.saving && Object.keys(errors).length === 0, (_e, cx) => this.saveSettings(cx))));
+  }
+
+  // The FUEL bar as the form's values would paint it: each zone from where it
+  // starts, over the context window. Nothing while a value is wrong.
+  zonePreview(t, num, values, errors) {
+    const limit = values.context_limit;
+    const head = div().px(10).pt(10).pb(4).text_size(9.5).font_bold().text_color(t.dim).child("FUEL ZONES PREVIEW");
+    if (Object.keys(errors).length > 0) {
+      return v_flex().child(head).child(div().px(10).text_size(10.5).text_color(t.dim).child("Fix the marked fields to see the zones."));
+    }
+    const stops = [[0, GREEN, "clear"], [values.near_dumb, YELLOW, "near dumb"], [values.dumb, PAPAYA, "dumb zone"], [values.deep_dumb, RED, "deep dumb"]]
+      .filter(([from]) => from < limit);
+    const parts = stops.map(([from, color], i) => [(Math.min(limit, stops[i + 1]?.[0] ?? limit) - from) / limit, color]);
+    const legend = stops.map(([from, color, name], i) => h_flex().gap(4).items_center()
+      .child(div().flex_none().size(7).rounded(1).bg(color))
+      .child(num(div().text_size(10).text_color(t.dim)).whitespace_nowrap()
+        .child(`${name} ${tokens(from)}–${tokens(Math.min(limit, stops[i + 1]?.[0] ?? limit))}`)));
+    return v_flex()
+      .child(head)
+      // FUEL is the context left, so an empty context sits at the right end.
+      .child(h_flex().px(10).child(this.bar(t, parts.slice().reverse(), 10)))
+      .child(h_flex().px(10).pt(6).gap(10).flex_wrap().children(legend))
+      .child(div().px(10).pt(4).text_size(10).text_color(t.dim)
+        .child("FUEL's bar drains from the right, through these zones from green to red."));
   }
 
   telemetry(t, num, d, width, chart) {
@@ -741,13 +878,19 @@ export default class Pitwall extends View {
     const cell = ([label, value, color]) => v_flex().flex_1().min_w(0)
       .child(div().whitespace_nowrap().text_size(9.5).text_color(t.dim).child(label))
       .child(num(div().whitespace_nowrap().text_size(13).font_bold()).when(Boolean(color), (el) => el.text_color(color)).child(tokens(value)));
+    // COST is car and crew at standard rates; the tooltip splits it.
+    const cost = d.cost_usd + d.crew_cost_usd;
+    const costCell = v_flex().id("cost").flex_1().min_w(0)
+      .tooltip(hasCrew ? `car ${dollars(d.cost_usd)} · crew ${dollars(d.crew_cost_usd)}\nstandard API rates` : "standard API rates")
+      .child(div().whitespace_nowrap().text_size(9.5).text_color(t.dim).child("COST"))
+      .child(num(div().whitespace_nowrap().text_size(13).font_bold()).child(dollars(cost)));
     const cells = [
-      ["INPUT", sum.input],
+      ["COST", null],
       ["OUTPUT", sum.output],
       ["C.READ", sum.cache_read],
       ["C.WRITE", sum.cache_write],
       ["THINK", sum.thinking],
-    ].map(cell);
+    ].map((c) => (c[0] === "COST" ? costCell : cell(c)));
     // Five across, or three then two under them when narrow; empty cells keep the columns.
     const perRow = width >= 330 ? 5 : 3;
     const rows = [];
@@ -798,6 +941,7 @@ export default class Pitwall extends View {
       title: "PIT CREW",
       short: "CREW",
       count: n,
+      rowH: 34,
       note: `${n} ${n === 1 ? "agent" : "agents"} · ${running} running`,
       body: () => this.crewRows(t, num, d, width),
     };
@@ -887,6 +1031,8 @@ export default class Pitwall extends View {
       return h_flex().id(`skill-${s.name}`).flex_none().h(20).px(10).gap(6).items_center()
         .tooltip(skillTip(s))
         .when(i % 2 === 1, (el) => el.bg(t.foreground + "08"))
+        // A skill that started but earned no output steps back.
+        .when(s.output === 0 && !running, (el) => el.opacity(0.45))
         // The plugin tag takes only the room the name leaves, so it goes first.
         .child(h_flex().flex_1().min_w(0).gap(5).items_center()
           .when(running, (el) => el.child(div().flex_none().text_size(9).text_color(YELLOW).child("▶")))

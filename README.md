@@ -95,9 +95,9 @@ Focus the pane that runs Claude Code and press the key. Press `q` or `Esc` in th
 
 The `herdr-app-mod/` folder holds the screen as a mod for the Herdr desktop app (`herdr-app`). The mod only draws. Every 1.5 seconds it runs `pitwall snapshot --json` and shows what the binary prints.
 
-The mod puts the four lists in two tabbed panels under `TELEMETRY`. The upper panel holds `PIT CREW` and `STRATEGY`. The lower panel holds `TIMING TOWER` and `TEAM RADIO`. Click a title in a panel's header to show that list. The red bar marks the list that shows. Each title except `TEAM RADIO` has its row count, and a narrow pane drops the counts. Each mod copy remembers its picks in `localStorage`, and a new copy starts on `PIT CREW` and `TEAM RADIO`.
+The mod puts the four lists in two tabbed panels under `TELEMETRY`. The upper panel holds `PIT CREW` and `STRATEGY`. The lower panel holds `TIMING TOWER` and `TEAM RADIO`. Click a title in a panel's header to show that list. A bright bar marks the list that shows. The mod keeps red for alarms and errors, so the brand, the selected tab and the buttons are neutral. Each title except `TEAM RADIO` has its row count, and a narrow pane drops the counts. Each mod copy remembers its picks in `localStorage`, and a new copy starts on `PIT CREW` and `TEAM RADIO`.
 
-A title shows only when its list has rows, and `TEAM RADIO` always shows. Without subagents and skills, the upper panel is gone. The panels have fixed heights: the upper one is always as tall as 5 crew rows, whichever tab shows and however many rows it has, and only shrinks when the pane is too short to hold it. The lower panel takes the rest of the pane. Each table scrolls inside its panel and shows its own scrollbar when it has more rows than fit. `PIT CREW` lists the newest subagent first, so the running ones are at the top.
+A title shows only when its list has rows, and `TEAM RADIO` always shows. Without subagents and skills, the upper panel is gone. With both tabs, the upper panel is always as tall as 5 crew rows, whichever tab shows and however many rows it has, so a switch does not move the lower panel. With one tab, it fits that tab's rows, up to the same height. Either way it only shrinks further when the pane is too short to hold it. The lower panel takes the rest of the pane. Each table scrolls inside its panel and shows its own scrollbar when it has more rows than fit. `PIT CREW` lists the newest subagent first, so the running ones are at the top.
 
 The mod runs the binary at the path in the `PITWALL` constant at the top of `herdr-app-mod/main.js`. If the repository is not at `~/Projects/pitwall`, change that path first. The section icons are SVG files in `herdr-app-mod/icons/`, which the mod loads from `mods/pitwall/icons` in the app's folder, so install the mod under the name `pitwall`.
 
@@ -135,12 +135,16 @@ The gauges have two layouts. A switch in the header's first row shows them as tw
 
 | Layout | Shows |
 | --- | --- |
-| `RESUME` | `FUEL` and `TYRES` as bars. The driver's limits go on the header's folder line, each with a small bar, the share used, and the time to the session's reset or the day of the week's. Hover for the full reset time. Below 360 units the small bars go. |
-| `DETAILED` | Every gauge as a tile with a large value, a bar, its chip, and one line of detail: `SESSION` and `WEEK` under `DRIVER`, `FUEL` and `TYRES` under `CAR`. Two tiles share a row, and a pane narrower than 300 units shows one. |
+| `RESUME` | `FUEL` and `TYRES` as bars, each with its chip, value and detail at the right. The driver's limits go on the header's last line as `5H 8% · 4h22m  7D 11% · Fri`: the share used, and the time to the session's reset or the day of the week's. Hover for the full reset time. |
+| `DETAILED` | Every gauge as a tile with a large value, a bar, its chip, and one line of detail: `SESSION` and `WEEK` under `DRIVER`, `FUEL` and `TYRES` under `CAR`. Two tiles share a row, and a pane narrower than 300 units shows one. Two tiles in a pane narrower than 440 units take the chips' short text. |
+
+In the mod, `FUEL`'s detail is the distance to the next zone, as `8k to dumb`, because that is the number to act on. Past `DEEP DUMB` it is the context used. The bar has a tick where each zone starts: a gap in the fill, or the zone's colour on the empty track. The chips are outlines in their colour, so a chip never reads as the end of a bar of the same colour. A red chip is solid and blinks.
+
+`TELEMETRY` shows `COST` in place of the input tokens, which caching keeps near zero. It is what the car and crew spent at Anthropic's standard first-party rates in `src/pricing.rs`, without fast mode: each request's input, output, cache reads, and cache writes at its model's prices, a write at 1.25 or 2 times the input price for its cache lifetime. Output costs 5 times the input price, and a cache read a tenth of it, except where `src/pricing.rs` lists the model's own cache read price. Requests of a model missing from the table cost nothing. Hover for the car and crew split. `pitwall snapshot --json` gives the two as `cost_usd` and `crew_cost_usd`, and the zone thresholds in `context`. A skill without output dims in `STRATEGY`.
 
 A new pane starts on `RESUME` and then remembers the last pick, the same way it remembers the tabs.
 
-The header shows the car's state as a coloured icon, and hovering it shows the state's name. A live state pulses.
+The header shows the car's state as a coloured icon with its name beside it. A pane narrower than 360 units shows only the icon, and hovering it shows the name. A live state pulses. The model drops its `claude-` prefix, and the folder is in the session title's tooltip. The header's last line shows only when it has something: the skill of the running car's latest request, and in `RESUME` the driver's limits.
 
 | Icon | Colour | State |
 | --- | --- | --- |
@@ -148,11 +152,11 @@ The header shows the car's state as a coloured icon, and hovering it shows the s
 | wrench | yellow | `TOOL <name>` |
 | crew | papaya | `CREW AT WORK ×n` |
 | P sign | dim | `PARKED · <time> ago` |
-| moon | dim | `IDLE` |
+| pause | dim | `IDLE` |
 | spinner | dim | `CONNECTING` |
 | crossed-out signal | red | `NO SIGNAL` |
 
-The gear at the end of the header's first row opens `ALARM SETTINGS` in place of the telemetry, with one field per [alarm threshold](#alarm-thresholds). Each field shows its default, and a variable that overrides it shows in yellow. `SAVE` or Enter runs `pitwall settings set` with every field. pitwall checks them all and saves only when all pass, and the form shows its answer: green when saved, red with pitwall's reason when not. `DEFAULTS` fills in every default, and `SAVE` keeps them. `BACK` or the gear returns to the telemetry, which uses the new thresholds from its next poll.
+The gear at the end of the header's first row opens `ALARM SETTINGS` in place of the telemetry, with one field per [alarm threshold](#alarm-thresholds). Each field shows its default, and a variable that overrides it shows in yellow. A field that differs from the saved value is marked `EDITED`. A field the form can already tell is wrong (not a number, or a fuel threshold above the next one) turns red with the reason, and `SAVE` stays off until it is fixed. Below the fields, `FUEL ZONES PREVIEW` paints the `FUEL` bar's zones at the values typed. `SAVE` or Enter runs `pitwall settings set` with every field. pitwall checks them all and saves only when all pass, and the form shows its answer: green when saved, red with pitwall's reason when not. `RESET TO DEFAULTS` fills in every default, and `SAVE` keeps them. `BACK` or the gear returns to the telemetry, which uses the new thresholds from its next poll. With unsaved edits, the first click warns and `BACK` becomes `DISCARD`, and a second click leaves without saving.
 
 To start a pane on other lists, give it an `upper` prop (`crew` or `strategy`) or a `lower` prop (`tower` or `radio`). A `gauges` prop (`resume` or `detailed`) sets the layout, and `"settings": true` opens the settings form. A prop wins over the remembered pick when the pane starts.
 

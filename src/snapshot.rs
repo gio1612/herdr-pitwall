@@ -35,6 +35,10 @@ pub struct Snapshot<'a> {
     /// `at_risk` or `burning`, else `null`.
     cache_alarm: Option<&'static str>,
     totals: Totals,
+    /// Dollars the car spent at standard rates, over requests of a known model.
+    cost_usd: f64,
+    /// As `cost_usd`, for the crew.
+    crew_cost_usd: f64,
     /// Output tokens per minute for the last 60 minutes, oldest first.
     output_per_minute: Vec<u64>,
     /// Most calls first.
@@ -139,6 +143,10 @@ struct Context {
     used: u64,
     limit: u64,
     zone: &'static str,
+    /// The tokens where each zone starts.
+    near_dumb: u64,
+    dumb: u64,
+    deep_dumb: u64,
 }
 
 #[derive(Serialize)]
@@ -243,6 +251,9 @@ pub fn project<'a>(
             used: t.context_used(),
             limit: limits.context,
             zone: FuelZone::of(t.context_used(), limits).name(),
+            near_dumb: limits.near_dumb,
+            dumb: limits.dumb,
+            deep_dumb: limits.deep_dumb,
         },
         cache_hit: t.cache_hit_rate(),
         tyres: t.tyre_temp(now).map(TyreTemp::name),
@@ -250,6 +261,8 @@ pub fn project<'a>(
         cache_rewrite_usd: t.cache_rewrite_usd(),
         cache_alarm: t.cache_alarm(now, limits).map(CacheAlarm::name),
         totals: t.totals().into(),
+        cost_usd: t.cost_usd(),
+        crew_cost_usd: team.crew_cost_usd(),
         output_per_minute: t.output_per_minute(now, MINUTES),
         tools: t
             .tools_ranked()
@@ -407,7 +420,7 @@ mod tests {
                 "laps": 2,
                 "clock_seconds": 210,
                 "driver": null,
-                "context": { "used": 1704, "limit": 200000, "zone": "clear" },
+                "context": { "used": 1704, "limit": 200000, "zone": "clear", "near_dumb": 150000, "dumb": 200000, "deep_dumb": 500000 },
                 "cache_hit": 2500.0 / 3214.0,
                 // 78% hit rate, 1.5 minutes after the latest request.
                 "tyres": "cool",
@@ -418,6 +431,9 @@ mod tests {
                 "cache_rewrite_usd": 1704.0 / 1e6 * 4.0 * 1.25,
                 "cache_alarm": null,
                 "totals": totals,
+                // Opus 5.5: $4 in, $20 out, $0.20 cache read, $5 5-minute write.
+                "cost_usd": (14.0 * 4.0 + 350.0 * 20.0 + 2500.0 * 0.2 + 700.0 * 5.0) / 1e6,
+                "crew_cost_usd": 0.0,
                 "output_per_minute": per_minute,
                 "crew": [],
                 "crew_totals": { "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "thinking": 0 },
