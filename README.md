@@ -131,7 +131,7 @@ Focus the pane that runs Claude Code and press the key. The mod pane watches the
 
 To watch a fixed folder, give the pane a `cwd` prop: `"args": { "direction": "right", "mod": "pitwall", "props": { "cwd": "/path/to/project" } }`. Without the prop, a pane that restarts reads its folder again: after an app start, or after a change to the mod's files. It takes the focused terminal, or the agent terminal in the focused tab when a mod pane has focus.
 
-The gauges have two layouts. A switch in the header's first row shows `RESUME` and `DETAILED`, and a click on the dim one changes the layout. A narrow pane shortens them to `R` and `D`.
+The gauges have two layouts. A switch in the header's first row shows them as two icons, bars for `RESUME` and a grid for `DETAILED`, with the name in each one's tooltip. The bright icon is the layout shown, and a click on the dim one changes it.
 
 | Layout | Shows |
 | --- | --- |

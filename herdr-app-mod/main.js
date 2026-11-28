@@ -170,8 +170,8 @@ function light(feed, t) {
   if (car.kind === "tool") return { icon: "state-tool", color: YELLOW, label: `TOOL ${toolLabel(car.tool)}`, live: true };
   const crewRunning = (feed.data.crew ?? []).filter((c) => c.state === "running").length;
   if (crewRunning > 0) return { icon: "crew", color: PAPAYA, label: `CREW AT WORK ×${crewRunning}`, live: true };
-  if (car.kind === "parked") return { icon: "state-parked", color: t.dim, label: `PARKED · ${since(car.idle_minutes)} ago`, live: false };
-  return { icon: "state-idle", color: t.dim, label: "IDLE", live: false };
+  if (car.kind === "parked") return { icon: "state-parked", color: t.foreground, label: `PARKED · ${since(car.idle_minutes)} ago`, live: false };
+  return { icon: "state-idle", color: t.foreground, label: "IDLE", live: false };
 }
 
 // A tool's latest time: purple for its best, green when no slower than its average.
@@ -237,8 +237,8 @@ function tyreNote(d) {
   return d.cold_in_seconds == null ? "cache" : `cold in ${countdown(d.cold_in_seconds)}`;
 }
 
-// The gauge layouts: [key, title, title in a narrow pane].
-const GAUGE_MODES = [["resume", "RESUME", "R"], ["detailed", "DETAILED", "D"]];
+// The gauge layouts: [key, the switch's tooltip]. Each draws as icons/mode-<key>.svg.
+const GAUGE_MODES = [["resume", "RESUME: bars"], ["detailed", "DETAILED: tiles"]];
 
 // Every gauge as data, which both layouts draw: the driver's plan windows
 // and the car's FUEL and TYRES.
@@ -474,7 +474,7 @@ export default class Pitwall extends View {
             .child(icon(state.icon, 13))
             .when(state.live, (el) => el.loop("opacity", { from: 0.35, to: 1, period: 1000 })))
           .child(div().flex_1())
-          .when(Boolean(d) && !this.settingsOpen, (el) => el.child(this.modeSwitch(t, width < 360)))
+          .when(Boolean(d) && !this.settingsOpen, (el) => el.child(this.modeSwitch(t)))
           .when(Boolean(d) && !narrow, (el) => el.child(lap()).child(clock()))
           .child(this.settingsButton(t)),
       )
@@ -612,15 +612,16 @@ export default class Pitwall extends View {
       .child(num(div().text_size(10).text_color(t.dim)).whitespace_nowrap().child(g.brief))));
   }
 
-  // RESUME and DETAILED, the shown one bright; a click on the other switches.
-  modeSwitch(t, narrow) {
-    return h_flex().flex_none().h(16).rounded(3).overflow_hidden().border(1).border_color(t.border)
-      .children(GAUGE_MODES.map(([key, title, short]) => div().id(`mode-${key}`).px(5).h_full().flex().items_center()
-        .text_size(9).font_bold()
+  // RESUME and DETAILED as icons, the shown one bright; a click on the other switches.
+  modeSwitch(t) {
+    return h_flex().flex_none().h(18).rounded(3).overflow_hidden().border(1).border_color(t.border)
+      .children(GAUGE_MODES.map(([key, tip]) => div().id(`mode-${key}`).w(20).h_full().flex().items_center().justify_center()
+        .tooltip(tip)
         .when(this.mode === key, (el) => el.bg(t.foreground + "1f").text_color(t.foreground))
         .when(this.mode !== key, (el) => el.text_color(t.dim).cursor_pointer()
+          .hover((s) => s.text_color(t.foreground))
           .on_click((_e, cx) => this.chooseMode(key, cx)))
-        .child(narrow ? short : title)));
+        .child(icon(`mode-${key}`, 11))));
   }
 
   chooseMode(key, cx) {
