@@ -3,7 +3,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input } from "gpui-base";
-import { exec, focused, panes, spaces, home, props, run, settings, theme } from "herdr";
+import { checking, exec, focused, panes, spaces, home, props, run, settings, theme } from "herdr";
 
 // Where the pitwall binary may be, first match wins: a clone at ~/<REPO>,
 // the plugin's folder as herdr records it in plugins.json (a GitHub install
@@ -433,6 +433,9 @@ export default class Pitwall extends View {
       });
       return [key, state];
     }));
+    // `herdr-app check` runs init() for real: draw the waiting screen, but
+    // run no programs and start no timer.
+    if (checking()) return;
     if (p?.settings) this.toggleSettings(cx);
     this.poll(cx);
     cx.timer.every(POLL_MS, (cx) => this.poll(cx));
@@ -586,8 +589,8 @@ export default class Pitwall extends View {
         h_flex()
           .gap(8)
           .items_center()
-          // Red is for alarms, so the brand is neutral. The mark, a gauge in
-          // FUEL's zone colours, is a full-colour image, not a tinted glyph.
+          // Red is for alarms, so the brand is neutral. The mark, a prompt
+          // racing to a chequered flag, is a full-colour image, not a tinted glyph.
           .child(h_flex().flex_none().pl(2).pr(6).h(18).gap(5).items_center().rounded(2).bg(t.foreground + "17")
             .child(image(`${ICONS}/mark.svg`).w(14).h(14).flex_none())
             .child(div().text_size(11).font_bold().italic().child("PITWALL")))
@@ -647,7 +650,7 @@ export default class Pitwall extends View {
 
   // A section's header: its titles, [{key, title, count, on, pick}], then the
   // note of the shown one on the right. With more than one title they are
-  // tabs: the shown one bright beside the red bar, the others dim and picked
+  // tabs: the shown one bright beside a foreground bar, the others dim and picked
   // with a click.
   section(t, num, heads, note) {
     return h_flex()
