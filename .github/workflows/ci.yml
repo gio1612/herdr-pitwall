@@ -31,4 +31,4 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: node --check herdr-app-mod/main.js
+      - run: node --check mods/pitwall/main.js

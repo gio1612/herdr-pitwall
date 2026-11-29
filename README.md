@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="herdr-app-mod/icons/mark.svg" width="96" height="96" alt="Pitwall mark: a prompt racing to a chequered flag">
+  <img src="mods/pitwall/icons/mark.svg" width="96" height="96" alt="Pitwall mark: a prompt racing to a chequered flag">
 </p>
 
 <h1 align="center">Pitwall</h1>
@@ -76,11 +76,11 @@ The plugin's folder also holds the desktop app mod. herdr records that folder in
 
 	```sh
 	PITWALL_ROOT=$(awk '/"plugin_id": *"pitwall"/{f=1} f&&/"plugin_root"/{gsub(/.*"plugin_root": *"|",?$/,""); print; exit}' ~/.config/herdr/plugins.json)
-	ln -sfn "$PITWALL_ROOT/herdr-app-mod" ~/.config/herdr-app/mods/pitwall
+	ln -sfn "$PITWALL_ROOT/mods/pitwall" ~/.config/herdr-app/mods/pitwall
 	herdr-app check ~/.config/herdr-app/mods/pitwall
 	```
 
-	`herdr plugin update` moves the plugin to a new folder, so run these lines again after an update. From a clone, link `~/Projects/pitwall/herdr-app-mod` instead.
+	`herdr plugin update` moves the plugin to a new folder, so run these lines again after an update. From a clone, link `~/Projects/pitwall/mods/pitwall` instead.
 
 2. Bind a key in the `global` section of `~/.config/herdr-app/keys.json`:
 
@@ -136,7 +136,7 @@ cargo test             # parser, telemetry, and snapshot tests against tests/fix
 cargo build --release  # the mod picks up the new binary on its next poll
 ```
 
-Herdr reloads a mod when its files change, so with the symlink above an edit to `herdr-app-mod/main.js` shows at once. `herdr-app check herdr-app-mod` loads it once and reports errors.
+Herdr reloads a mod when its files change, so with the symlink above an edit to `mods/pitwall/main.js` shows at once. `herdr-app check mods/pitwall` loads it once and reports errors.
 
 ## License
 

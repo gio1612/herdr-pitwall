@@ -1,4 +1,4 @@
 /target
 # Herdr writes these into a mod folder it loads.
-/herdr-app-mod/jsconfig.json
-/herdr-app-mod/gpui-kit.d.ts
+/mods/pitwall/jsconfig.json
+/mods/pitwall/gpui-kit.d.ts
